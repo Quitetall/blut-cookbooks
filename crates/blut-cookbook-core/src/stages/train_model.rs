@@ -89,6 +89,115 @@ pub struct Args {
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_every_steps: Option<u32>,
+    /// Directories put first on the trainer's `PYTHONPATH`, holding the
+    /// project code that `python` ingredients and `collate` name. Their
+    /// contents are hashed: see `code_sha256`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_dirs: Vec<std::path::PathBuf>,
+    /// The hash of `code_dirs`, as [`code_dirs_sha256`] computes it. Required
+    /// with `code_dirs`, and checked before the trainer starts: being an
+    /// argument, it is part of the cache key, so an edit to the user's code
+    /// is a new key instead of a stale cached checkpoint. A mismatch is
+    /// refused with the hash the directories have now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sha256: Option<String>,
+    /// `"package.module:function"` in `code_dirs` that collates a batch of
+    /// raw dataset rows. Unset: HuggingFace causal LMs get packed token
+    /// blocks and every other model the rows as a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collate: Option<String>,
+}
+
+/// Whether these arguments run user code: a `python` model, loss or step
+/// ingredient, or a `collate` target.
+fn uses_user_code(args: &Args) -> bool {
+    [&args.model, &args.loss, &args.step]
+        .iter()
+        .any(|ing| ing.name == "python")
+        || args.collate.is_some()
+}
+
+/// The content hash of the code directories, in order: every file's path
+/// relative to its directory and its bytes, except Python's caches (which
+/// importing the code writes) and dot-entries such as `.git`.
+pub fn code_dirs_sha256(dirs: &[std::path::PathBuf]) -> std::io::Result<String> {
+    fn walk(
+        root: &std::path::Path,
+        cur: &std::path::Path,
+        out: &mut Vec<(String, std::path::PathBuf)>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(cur)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "__pycache__" || name.ends_with(".pyc") {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::metadata(&path)?.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                out.push((rel.to_string_lossy().replace('\\', "/"), path));
+            }
+        }
+        Ok(())
+    }
+    let mut manifest = String::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files)?;
+        files.sort();
+        for (rel, path) in files {
+            let hash = ContentHash::of_bytes(&std::fs::read(&path)?);
+            manifest.push_str(&format!("{i}\0{rel}\0{}\n", hash.to_hex()));
+        }
+    }
+    Ok(ContentHash::of_bytes(manifest.as_bytes()).to_hex())
+}
+
+/// Refuse user code that the cache key would not cover: `python`
+/// ingredients or `collate` without `code_dirs`, `code_dirs` without
+/// `code_sha256`, or a hash the directories no longer have.
+fn check_user_code(args: &Args) -> Result<(), StageError> {
+    if uses_user_code(args) && args.code_dirs.is_empty() {
+        return Err(StageError::BadInput(
+            "a python ingredient or collate needs code_dirs: the directories \
+             holding that code, which the stage hashes into its cache key"
+                .into(),
+        ));
+    }
+    if args.code_dirs.is_empty() {
+        if args.code_sha256.is_some() {
+            return Err(StageError::BadInput(
+                "code_sha256 is set but code_dirs is empty".into(),
+            ));
+        }
+        return Ok(());
+    }
+    for dir in &args.code_dirs {
+        if !dir.is_dir() {
+            return Err(StageError::BadInput(format!(
+                "code_dirs entry is not a directory: {}",
+                dir.display()
+            )));
+        }
+    }
+    let actual = code_dirs_sha256(&args.code_dirs).map_err(|source| StageError::Io {
+        path: args.code_dirs[0].clone(),
+        source,
+    })?;
+    match &args.code_sha256 {
+        None => Err(StageError::BadInput(format!(
+            "code_dirs needs code_sha256, the hash that keys the cache; \
+             the directories hash to {actual}"
+        ))),
+        Some(want) if *want != actual => Err(StageError::BadInput(format!(
+            "code_sha256 {want} does not match code_dirs, which hash to {actual}; \
+             the code changed since the arguments were written"
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Multi-GPU parallel strategy. `Ddp` (default) replicates the model per rank;
@@ -167,6 +276,11 @@ impl Stage for TrainModel {
         4 * args.nproc_per_node.max(1)
     }
 
+    /// User code is checked before the stage waits for a GPU.
+    async fn preflight(&self, args: &Args) -> Result<(), StageError> {
+        check_user_code(args)
+    }
+
     async fn run(
         &self,
         ctx: &StageContext,
@@ -198,6 +312,7 @@ async fn train(
                 .into(),
         ));
     }
+    check_user_code(args)?;
     if !input.path.exists() {
         return Err(StageError::BadInput(format!(
             "dataset not found: {}",
@@ -231,6 +346,8 @@ async fn train(
         "checkpoint_every_steps": args.checkpoint_every_steps,
         "checkpoint_every_secs": args.checkpoint_every_secs,
         "log_every_steps": args.log_every_steps,
+        "code_dirs": args.code_dirs,
+        "collate": args.collate,
     });
     let config_path = ctx.stage_dir.join("train_config.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).map_err(
@@ -361,6 +478,21 @@ fn trainer_command(
     if let Some(slot) = &ctx.checkpoint {
         env.extend(slot.env_vars().into_iter().map(|(k, v)| (k.to_string(), v)));
     }
+    // User code first on the path, ahead of anything installed under the
+    // same name; the trainer refuses a target that resolves outside it.
+    if !args.code_dirs.is_empty() {
+        let existing = std::env::var_os("PYTHONPATH");
+        let paths = args
+            .code_dirs
+            .iter()
+            .cloned()
+            .chain(existing.iter().flat_map(std::env::split_paths));
+        let joined = std::env::join_paths(paths)
+            .map_err(|e| StageError::BadInput(format!("code_dirs: {e}")))?;
+        env.push(("PYTHONPATH".into(), joined.to_string_lossy().into_owned()));
+        // Importing the code must not write caches into the hashed tree.
+        env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    }
     Ok(TrainerLaunch { cmdline, env })
 }
 
@@ -393,6 +525,10 @@ impl Stage for TrainModelOnSplit {
 
     fn memory_gib_for(&self, args: &Args) -> u32 {
         TrainModel.memory_gib_for(args)
+    }
+
+    async fn preflight(&self, args: &Args) -> Result<(), StageError> {
+        check_user_code(args)
     }
 
     async fn run(
@@ -467,6 +603,9 @@ mod tests {
             "checkpoint_every_steps",
             "checkpoint_every_secs",
             "log_every_steps",
+            "code_dirs",
+            "code_sha256",
+            "collate",
         ] {
             assert!(v.get(key).is_none(), "{key} serialized while unset");
         }
@@ -600,5 +739,134 @@ mod tests {
         let back: IngredientCfg = serde_json::from_str(&json).unwrap();
         assert_eq!(back.kind, "optimizer");
         assert_eq!(back.name, "adamw");
+    }
+
+    /// A project package on disk, the way `code_dirs` points at one.
+    fn user_code() -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("pkg")).unwrap();
+        std::fs::write(td.path().join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(
+            td.path().join("pkg/losses.py"),
+            "def make_loss():\n    return lambda out, batch: out.sum()\n",
+        )
+        .unwrap();
+        td
+    }
+
+    fn python_loss_args(code: &std::path::Path, sha: Option<String>) -> Args {
+        let mut args = minimal_args();
+        args.loss = IngredientCfg {
+            kind: "loss".into(),
+            name: "python".into(),
+            config: serde_json::json!({"target": "pkg.losses:make_loss"}),
+        };
+        args.code_dirs = vec![code.to_path_buf()];
+        args.code_sha256 = sha;
+        args
+    }
+
+    #[tokio::test]
+    async fn matching_code_hash_passes_preflight() {
+        let code = user_code();
+        let sha = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        let args = python_loss_args(code.path(), Some(sha));
+        TrainModel.preflight(&args).await.unwrap();
+        TrainModelOnSplit.preflight(&args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_python_ingredient_without_code_dirs_is_refused() {
+        let code = user_code();
+        let mut args = python_loss_args(code.path(), None);
+        args.code_dirs.clear();
+        let r = TrainModel.preflight(&args).await;
+        assert!(
+            matches!(&r, Err(StageError::BadInput(m)) if m.contains("needs code_dirs")),
+            "got {r:?}"
+        );
+        let mut args = minimal_args();
+        args.collate = Some("pkg.data:collate".into());
+        assert!(TrainModel.preflight(&args).await.is_err(), "collate alone");
+    }
+
+    #[tokio::test]
+    async fn code_dirs_without_a_hash_are_refused_with_the_hash() {
+        let code = user_code();
+        let sha = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        let r = TrainModel
+            .preflight(&python_loss_args(code.path(), None))
+            .await;
+        assert!(
+            matches!(&r, Err(StageError::BadInput(m)) if m.contains(&sha)),
+            "got {r:?}"
+        );
+    }
+
+    /// The point of the hash: an edit to the user's code after the
+    /// arguments were written is refused, not trained under the old key.
+    #[tokio::test]
+    async fn an_edit_to_the_code_is_refused() {
+        let code = user_code();
+        let sha = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        std::fs::write(
+            code.path().join("pkg/losses.py"),
+            "def make_loss():\n    return lambda out, batch: 2 * out.sum()\n",
+        )
+        .unwrap();
+        let r = TrainModel
+            .preflight(&python_loss_args(code.path(), Some(sha)))
+            .await;
+        assert!(
+            matches!(&r, Err(StageError::BadInput(m)) if m.contains("does not match")),
+            "got {r:?}"
+        );
+    }
+
+    #[test]
+    fn the_hash_ignores_python_caches_and_dot_entries_but_not_new_files() {
+        let code = user_code();
+        let dirs = [code.path().to_path_buf()];
+        let before = code_dirs_sha256(&dirs).unwrap();
+        std::fs::create_dir_all(code.path().join("pkg/__pycache__")).unwrap();
+        std::fs::write(code.path().join("pkg/__pycache__/losses.pyc"), "x").unwrap();
+        std::fs::write(code.path().join("pkg/stale.pyc"), "x").unwrap();
+        std::fs::create_dir_all(code.path().join(".git")).unwrap();
+        std::fs::write(code.path().join(".git/HEAD"), "x").unwrap();
+        assert_eq!(code_dirs_sha256(&dirs).unwrap(), before);
+        std::fs::write(code.path().join("pkg/extra.py"), "").unwrap();
+        assert_ne!(code_dirs_sha256(&dirs).unwrap(), before);
+    }
+
+    #[test]
+    fn code_sha256_without_code_dirs_is_refused() {
+        let mut args = minimal_args();
+        args.code_sha256 = Some("abc".into());
+        assert!(check_user_code(&args).is_err());
+    }
+
+    #[test]
+    fn code_dirs_lead_the_trainer_path_and_reach_its_config() {
+        let td = tempfile::tempdir().unwrap();
+        let ctx = StageContext::for_test(td.path().to_path_buf(), td.path().join("stage"));
+        let code = user_code();
+        let args = python_loss_args(code.path(), None);
+        let launch = trainer_command(&ctx, &args, &td.path().join("c.json")).unwrap();
+        let path = launch
+            .env
+            .iter()
+            .find(|(k, _)| k == "PYTHONPATH")
+            .map(|(_, v)| v.clone())
+            .expect("PYTHONPATH set");
+        let first = std::env::split_paths(&path).next().unwrap();
+        assert_eq!(first, code.path());
+        assert!(
+            launch
+                .env
+                .iter()
+                .any(|(k, v)| k == "PYTHONDONTWRITEBYTECODE" && v == "1")
+        );
+        let none = trainer_command(&ctx, &minimal_args(), &td.path().join("c.json")).unwrap();
+        assert!(none.env.iter().all(|(k, _)| k != "PYTHONPATH"));
     }
 }

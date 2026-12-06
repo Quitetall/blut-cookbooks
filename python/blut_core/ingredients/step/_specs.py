@@ -155,3 +155,22 @@ def _gradient_accumulation():
         cache_relevant=False,
         build=_build_grad_accum,
     )
+
+
+# ---- Python (user code; see blut_core.custom) -----------------------------
+# Your own training step: the factory returns `step_fn(model, optimizer, loss_fn, batch) -> loss`;
+# it owns forward, backward, clipping and `optimizer.step()`.
+def _build_python_step(cfg):
+    from blut_core.custom import build_from_target
+    return build_from_target(cfg.target, cfg.kwargs, "step")
+
+
+@register_ingredient
+def _python_step():
+    from blut_core.custom import PythonTargetConfig
+    return IngredientSpec(
+        name="python", kind="step", config_cls=PythonTargetConfig,
+        # Unlike the stock steps it computes the forward pass itself.
+        cache_relevant=True,
+        build=_build_python_step,
+    )

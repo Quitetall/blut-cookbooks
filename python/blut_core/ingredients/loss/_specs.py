@@ -189,3 +189,20 @@ def _dpo():
         cache_relevant=True,
         build=_build_dpo,
     )
+
+
+# ---- Python (user code; see blut_core.custom) -----------------------------
+# Your own loss: the factory returns `loss_fn(output, batch) -> scalar tensor`.
+def _build_python_loss(cfg):
+    from blut_core.custom import build_from_target
+    return build_from_target(cfg.target, cfg.kwargs, "loss")
+
+
+@register_ingredient
+def _python_loss():
+    from blut_core.custom import PythonTargetConfig
+    return IngredientSpec(
+        name="python", kind="loss", config_cls=PythonTargetConfig,
+        cache_relevant=True,
+        build=_build_python_loss,
+    )

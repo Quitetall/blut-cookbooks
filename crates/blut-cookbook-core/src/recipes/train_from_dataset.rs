@@ -16,7 +16,7 @@ use blut::recipes::recipe::Recipe;
 use blut_backends::stages::split_train_eval::{Args as SplitArgs, SplitTrainEval};
 use blut_backends::stages::take_eval::TakeEval;
 
-use crate::recipes::shared::{CheckpointOptions, DatasetSelect, TrainShape};
+use crate::recipes::shared::{CheckpointOptions, DatasetSelect, TrainShape, UserCode};
 use crate::stages::IngredientCfg;
 use crate::stages::evaluate_model::{EvaluateHeldOut, HeldOutArgs};
 use crate::stages::load_dataset::{Args as LoadArgs, LoadDataset};
@@ -72,6 +72,10 @@ pub struct Args {
     /// `train_attempts`.
     #[serde(flatten)]
     pub checkpoints: CheckpointOptions,
+    /// `code_dirs`, `code_sha256`, `collate`: project code for `python`
+    /// ingredients.
+    #[serde(flatten)]
+    pub user_code: UserCode,
 }
 
 fn default_split() -> String {
@@ -226,6 +230,9 @@ fn train_args(args: &Args) -> TrainArgs {
         checkpoint_every_steps: args.checkpoints.checkpoint_every_steps,
         checkpoint_every_secs: args.checkpoints.checkpoint_every_secs,
         log_every_steps: args.checkpoints.log_every_steps,
+        code_dirs: args.user_code.code_dirs.clone(),
+        code_sha256: args.user_code.code_sha256.clone(),
+        collate: args.user_code.collate.clone(),
     }
 }
 
@@ -244,6 +251,7 @@ mod tests {
             dataset: DatasetSelect::default(),
             shape: TrainShape::default(),
             checkpoints: CheckpointOptions::default(),
+            user_code: UserCode::default(),
             model: IngredientCfg {
                 kind: "model".into(),
                 name: "from_pretrained".into(),
