@@ -10,8 +10,8 @@ all-features = true
 ignore = [
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3 is unmaintained but has no known vulnerability; it arrives through the blut engine, whose own deny.toml carries the same waiver until the engine migrates its cache and P2P wire codec" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained but has no known vulnerability; it arrives through serde_yaml 0.9 in the blut engine, which parses local operator-written config only, and whose own deny.toml carries the same waiver until the engine migrates to a safe-Rust YAML parser" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known vulnerability; it arrives only through the blut engine (directly and through cron 0.15), whose own deny.toml carries the same waiver, dated 2026-11-19, until engine 0.3 moves to jiff and replaces cron" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained but has no known vulnerability; it arrives only through the blut engine, whose own deny.toml carries the same waiver, dated 2026-11-19, until engine 0.3 drops it" },
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained-only, no known vulnerability: chrono arrives only through the blut engine's object_store 0.14 (its `cloud` and `s3` features); the engine itself uses jiff since 0.3.0-alpha.1 and carries the same waiver. Drop with the first object_store release that leaves chrono" },
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained-only, no known vulnerability: humantime arrives only through the blut engine's object_store 0.14 (its `cloud` and `s3` features); the engine carries the same waiver. Drop with the first object_store release that leaves humantime" },
 ]
 
 [licenses]
