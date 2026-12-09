@@ -14,7 +14,7 @@ registry (models, optimizers, schedulers, losses, training steps), the generic
 trainer, and the run context, metric log, and checkpoint contract. Install it,
 or put this repository's `python` directory on `PYTHONPATH`.
 
-The engine comes from crates.io (`blut = "=0.2.0-alpha.1"`); this repository
+The engine comes from crates.io (`blut = "=0.3.0-alpha.1"`); this repository
 builds with no sibling checkouts. LamQuant may add untracked local Cargo
 overrides for editable development.
 
@@ -27,7 +27,7 @@ PYTHONPATH=python python -m pytest -q python
 
 CI runs both, plus `rustfmt`, `clippy -D warnings`, `cargo-deny` (advisories,
 licenses, sources), and a compile check on the declared minimum Rust
-version, 1.99.
+version, 1.100.
 
 ## Train a model
 
