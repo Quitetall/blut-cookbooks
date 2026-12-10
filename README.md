@@ -209,7 +209,7 @@ through the `python` ingredients above:
 | Argument | Meaning |
 |---|---|
 | `shuffle` | `false` draws batches in the dataset's order every epoch, for a run compared step by step with another loop. Default `true`: a fresh seeded order each epoch |
-| `skip_none_batches` | Skip a batch that `collate` returns as `None` (rows it cannot use, such as rows too long for the model) and report the count at the end of each epoch (`skipped_batches`). Unset, such a batch fails the run. Needs `collate` |
+| `skip_none_batches` | Skip a batch that `collate` returns as `None` (rows it cannot use, such as rows too long for the model) and report the count at the end of each epoch (`skipped_batches`). A skipped batch is not a step, so a run that skips ends below the step total, which counts every batch. Unset, such a batch fails the run. Needs `collate` |
 | `dataset_lazy` | Index the JSONL dataset by line offset and read a row when a batch needs it, instead of reading the whole file into memory. JSONL only; a line that is not JSON fails when it is read |
 
 Each is a boolean and, left unset, is not part of the stage's arguments, so
