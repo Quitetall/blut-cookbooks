@@ -573,6 +573,194 @@ def build_optimization(config: dict, model) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# Optimizer steps: accumulation windows, step counts, optimizer hooks
+# ---------------------------------------------------------------------------
+#
+# Without `grad_accum` the step ingredient takes one batch and steps the
+# optimizer itself, as it always has. With it, the trainer takes one optimizer
+# step per window of `grad_accum` micro-batches; the last window of an epoch
+# is flushed even when it is shorter. `global_step`, the checkpoint cadence,
+# `max_steps` and the progress total then count windows. The `per_step`
+# scheduler, the EMA and the optimizer step count are driven from optimizer
+# post-step hooks, so they follow the optimizer steps actually taken whatever
+# took them. The step forms the trainer accepts are described in
+# `blut_core.ingredients.step._specs`.
+
+def _positive_int(config: dict, key: str) -> "int | None":
+    """An optional positive integer option; anything else is refused."""
+    value = config.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{key} must be a positive integer, got {value!r}")
+    return value
+
+
+def plan_steps(batches_per_epoch: int, epochs: int, grad_accum: "int | None" = None,
+               max_steps: "int | None" = None, batches_per_optimizer_step: int = 1) -> tuple:
+    """(steps, optimizer steps) of a run.
+
+    Steps are what `global_step` counts: batches without `grad_accum`, and
+    windows with it, `ceil(batches_per_epoch / grad_accum)` per epoch since
+    each epoch's last window is flushed. `max_steps` caps them, and may not
+    ask for more than the epochs hold. Optimizer steps are the steps over
+    `batches_per_optimizer_step` (the `gradient_accumulation` step's count):
+    what a per-step schedule is sized to."""
+    per_epoch = batches_per_epoch if grad_accum is None else math.ceil(batches_per_epoch / grad_accum)
+    planned = epochs * per_epoch
+    steps = planned
+    if max_steps is not None:
+        if max_steps > planned:
+            unit = "batches" if grad_accum is None else f"windows of {grad_accum} batches"
+            raise ValueError(
+                f"max_steps {max_steps} is more than the {planned} steps that {epochs} "
+                f"epochs of {per_epoch} {unit} hold; raise epochs or lower max_steps")
+        steps = max_steps
+    return steps, steps // batches_per_optimizer_step
+
+
+def _batches_per_optimizer_step(step_fn, config: dict) -> int:
+    """The batches a step takes per optimizer step: its `accumulation_steps`
+    (the gradient_accumulation step sets it), else the configured
+    gradient_accumulation step's count (a caller may hand the loop a step
+    built elsewhere), else 1."""
+    count = getattr(step_fn, "accumulation_steps", None)
+    if count is None:
+        step_cfg = config.get("step") or {}
+        if step_cfg.get("name") == "gradient_accumulation":
+            count = int((step_cfg.get("config") or {}).get("accumulation_steps", 4))
+    return int(count) if count else 1
+
+
+def _window_form(step_fn, step_name: str, batches_per_opt_step: int = 1) -> str:
+    """How a step takes part in a `grad_accum` window: "window" (it is called
+    with the micro-batches as a list and steps the optimizer itself) or
+    "micro" (the trainer runs its `micro_loss` per micro-batch and steps the
+    optimizer). Any other step, and one that accumulates by itself, is
+    refused."""
+    if batches_per_opt_step > 1:
+        raise ValueError(
+            f"step {step_name!r} accumulates gradients itself; with grad_accum the "
+            "trainer accumulates, so use the standard step (or token_weighted) instead")
+    if getattr(step_fn, "window", False) is True:
+        return "window"
+    if callable(getattr(step_fn, "micro_loss", None)):
+        return "micro"
+    raise ValueError(
+        f"grad_accum needs a step that takes an accumulation window, and step "
+        f"{step_name!r} takes one batch and steps the optimizer itself. Use standard or "
+        "token_weighted, or a python step whose callable sets `window = True` or has "
+        "`micro_loss`")
+
+
+def _window_units(batches, grad_accum: "int | None"):
+    """The units of training: each batch without `grad_accum`; with it, lists
+    of `grad_accum` batches, the last one of the epoch possibly shorter."""
+    if grad_accum is None:
+        yield from batches
+        return
+    window = []
+    for batch in batches:
+        window.append(batch)
+        if len(window) == grad_accum:
+            yield window
+            window = []
+    if window:
+        yield window
+
+
+def accumulate_window(model, optimizer, loss_fn, step_fn, window, no_sync: bool = False):
+    """One optimizer step over `window`, a list of micro-batches, for a step
+    with `micro_loss`. Returns (the window's loss, its metrics).
+
+    The gradients are zeroed, then each micro-batch's loss times its share of
+    the window goes backward: `1 / len(window)` (the loss divided by the
+    window's true length, so a flushed short window is not under-weighted),
+    or the step's `window_weights(window)`. The window's loss and each metric
+    are the same weighted sums. `optimizer.step()` then runs the pre-step hooks
+    (the step's clip) and the post-step hooks. Under DDP (`no_sync`) every
+    micro-batch but the last skips the gradient all-reduce, which the last one
+    does for the whole window."""
+    import contextlib
+    weights_of = getattr(step_fn, "window_weights", None)
+    weights = weights_of(window) if callable(weights_of) else None
+    if weights is not None and len(weights) != len(window):
+        raise ValueError(
+            f"window_weights gave {len(weights)} shares for a window of {len(window)} "
+            "micro-batches")
+    n = len(window)
+    optimizer.zero_grad()
+    total = None
+    sums = {}
+    for i, micro in enumerate(window):
+        sync = contextlib.nullcontext() if not no_sync or i == n - 1 else model.no_sync()
+        with sync:
+            loss, metrics = _split_step_result(step_fn.micro_loss(model, loss_fn, micro))
+            if not hasattr(loss, "backward"):
+                raise TypeError(
+                    f"micro_loss returned a {type(loss).__name__}; it must return the "
+                    "loss tensor, which the trainer runs backward on")
+            share = loss / n if weights is None else loss * weights[i]
+            share.backward()
+        part = share.detach()
+        total = part if total is None else total + part
+        for name, value in metrics.items():
+            if name == "grad_norm":
+                raise ValueError(
+                    "micro_loss metric 'grad_norm' is not allowed: under grad_accum the "
+                    "trainer reports the window's gradient norm itself")
+            value = value / n if weights is None else value * weights[i]
+            sums[name] = value if name not in sums else sums[name] + value
+    optimizer.step()
+    return total, sums
+
+
+class _OptimizerHooks:
+    """The trainer's optimizer step hooks, registered the way the `per_step`
+    scheduler registers its own (`register_step_pre_hook`,
+    `register_step_post_hook`). Pre-step: the step's gradient clip, for a
+    `grad_accum` window the trainer accumulates. Post-step: the EMA update,
+    then the optimizer step count.
+
+    Every real `optimizer.step()` runs them, whoever calls it (the step, a
+    mixed-precision scaler that did not skip it, the trainer), and nothing
+    else does: a skipped step is neither counted nor averaged."""
+
+    def __init__(self, optimizer, model, *, clip=None, ema=None):
+        self.steps = 0
+        self.last_norm = None
+        self._model = model
+        self._clip = clip
+        self._ema = ema
+        self._handles = []
+        if not (hasattr(optimizer, "register_step_pre_hook")
+                and hasattr(optimizer, "register_step_post_hook")):
+            if clip is not None or ema is not None:
+                raise ValueError(
+                    f"optimizer {type(optimizer).__name__} has no step hooks "
+                    "(register_step_pre_hook/register_step_post_hook), which an ema "
+                    "and grad_accum clipping need")
+            self.steps = None  # not counted
+            return
+        if clip is not None:
+            self._handles.append(optimizer.register_step_pre_hook(self._pre))
+        self._handles.append(optimizer.register_step_post_hook(self._post))
+
+    def _pre(self, _optimizer, _args, _kwargs):
+        self.last_norm = self._clip.apply(self._model.parameters())
+
+    def _post(self, _optimizer, _args, _kwargs):
+        if self._ema is not None:
+            self._ema.update_parameters(_ddp_unwrap(self._model))
+        self.steps += 1
+
+    def remove(self):
+        for handle in self._handles:
+            handle.remove()
+        self._handles = []
+
+
+# ---------------------------------------------------------------------------
 # Dataset loading
 # ---------------------------------------------------------------------------
 
@@ -880,7 +1068,8 @@ def _to_device(batch, device):
 #: Names the trainer writes into its own step and epoch metric lines; a step
 #: that reported one of them would overwrite the trainer's value.
 RESERVED_METRICS = frozenset(
-    {"kind", "phase", "step", "epoch", "loss", "lr", "n_batches", "rank", "skipped_batches"})
+    {"kind", "phase", "step", "epoch", "loss", "lr", "n_batches", "n_steps", "rank",
+     "skipped_batches"})
 
 
 def _split_step_result(result):
@@ -988,6 +1177,25 @@ def train_loop(config: dict, ingredients: dict, dataset):
     shuffle = _flag(config, "shuffle", True)
     skip_none = _flag(config, "skip_none_batches", False)
 
+    # Optimizer-step options: an accumulation window and a cap on the steps.
+    # Unset, the loop is the per-batch loop it always was.
+    grad_accum = _positive_int(config, "grad_accum")
+    max_steps = _positive_int(config, "max_steps")
+    step_name = (config.get("step") or {}).get("name", "standard")
+    batches_per_opt_step = _batches_per_optimizer_step(step_fn, config)
+    window_form = (_window_form(step_fn, step_name, batches_per_opt_step)
+                   if grad_accum is not None else None)
+    if max_steps is not None and batches_per_opt_step > 1:
+        raise ValueError(
+            f"max_steps counts optimizer steps, and with step {step_name!r} a batch is "
+            f"1/{batches_per_opt_step} of one; set grad_accum (with the standard step) "
+            "instead")
+    ema_cfg = config.get("ema")
+    if ema_cfg is not None and (not isinstance(ema_cfg, dict) or ema_cfg.get("kind") != "ema"
+                                or not ema_cfg.get("name")):
+        raise ValueError(f"ema must be an ema ingredient {{kind: ema, name, config}}, "
+                         f"got {ema_cfg!r}")
+
     # Seeded again here (main seeded before the build): the data order and
     # every draw from now on are the seed's whatever the build consumed.
     seed_everything(seed)
@@ -1020,6 +1228,16 @@ def train_loop(config: dict, ingredients: dict, dataset):
     # Optimizer and scheduler come after placement and wrapping, from the
     # parameters the model will actually train with (see build_optimization).
     optimizer, scheduler = build_optimization(config, model)
+
+    # An EMA of the placed (and, under DDP, unwrapped) model's weights. The
+    # optimizer post-step hook updates it after every optimizer step.
+    ema = None
+    if ema_cfg is not None:
+        if strategy == "fsdp":
+            raise ValueError("ema is not supported with parallel_strategy=fsdp: the "
+                             "averaged copy would hold sharded parameters")
+        ema = build_ingredient("ema", ema_cfg["name"], ema_cfg.get("config"),
+                               model=_ddp_unwrap(model))
 
     batch_size = int(config.get("batch_size", 32))
     world = _ddp_world_size()
@@ -1060,43 +1278,62 @@ def train_loop(config: dict, ingredients: dict, dataset):
         dataloader = torch.utils.data.DataLoader(
             dataset, batch_size=batch_size, sampler=sampler, generator=generator,
             collate_fn=collate, **dl_kwargs)
+    # Read before the prefetcher wraps the loader: it has no length.
+    batches_per_epoch = len(dataloader)
     # Opt-in CUDA-stream prefetch: double-buffer the next batch onto a side
     # stream while the model computes the current one (GPU only).
     if (config.get("cuda_prefetch", False)
             and str(device) != "cpu" and torch.cuda.is_available()):
         dataloader = CudaPrefetcher(dataloader, device)
 
-    # Mid-stage checkpoints: the slot, the cadence, and where to start.
-    slot = _checkpoint_slot(config, ddp, strategy)
-    rank_dev = rank_device if ddp else ("cpu" if device == "cpu" else device)
-    batches_per_epoch = len(dataloader)
-    total_steps = batches_per_epoch * epochs
+    # `total_steps` is what `global_step` runs to (batches, or windows under
+    # grad_accum, capped by max_steps); a per-step schedule is sized to the
+    # optimizer steps among them.
+    total_steps, optimizer_steps = plan_steps(
+        batches_per_epoch, epochs, grad_accum, max_steps, batches_per_opt_step)
     # A per-step schedule learns the run's length here, before a resume loads
-    # its state. Its count is optimizer steps: the gradient_accumulation step
-    # steps once per `accumulation_steps` batches, carried across epochs.
+    # its state. Its count is optimizer steps: one per window under
+    # grad_accum, one per `accumulation_steps` batches under the
+    # gradient_accumulation step (carried across epochs), up to max_steps.
     per_step_schedule = getattr(scheduler, "interval", "epoch") == "step"
     if per_step_schedule:
-        optimizer_steps = total_steps
-        step_cfg = config.get("step") or {}
-        if step_cfg.get("name") == "gradient_accumulation":
-            accum = int((step_cfg.get("config") or {}).get("accumulation_steps", 4))
-            optimizer_steps = total_steps // accum
         scheduler.bind(optimizer_steps)
         if _is_rank0():
             print(f"[trainer] per-step {scheduler.schedule} schedule: "
                   f"{scheduler.warmup_steps} warmup of {scheduler.total_steps} steps")
+    hooks = _OptimizerHooks(
+        optimizer, model,
+        clip=getattr(step_fn, "clip", None) if window_form == "micro" else None,
+        ema=ema)
+    # A run whose LR moves within an epoch, or whose step is a window, logs
+    # the LR each step trained at on its step lines.
+    log_step_lr = grad_accum is not None or per_step_schedule
+    if _is_rank0() and (grad_accum is not None or max_steps is not None):
+        accum = (f"grad_accum={grad_accum} ({window_form} step), " if grad_accum is not None
+                 else "")
+        print(f"[trainer] {accum}{total_steps} steps ({optimizer_steps} optimizer steps)")
+
+    # Mid-stage checkpoints: the slot, the cadence, and where to start.
+    slot = _checkpoint_slot(config, ddp, strategy)
+    rank_dev = rank_device if ddp else ("cpu" if device == "cpu" else device)
     every_steps = int(config.get("checkpoint_every_steps") or 0)
     every_secs = float(config.get("checkpoint_every_secs") or 600)
     log_every = int(config.get("log_every_steps") or 0)
     fingerprint = None
     start_epoch, skip_batches, global_step = 1, 0, 0
+    # Micro-batches trained in the whole run (batches without grad_accum).
+    micro_step = 0
     # (python-float loss sum, on-device loss sum, batches trained) of the
     # interrupted epoch. The device sum is kept as the tensor it was so the
     # epoch loss adds up in the same order and precision as an uninterrupted
     # run. `skip_batches` is the position in the epoch: the batches trained
-    # plus those skipped as None, which `resume_skipped` counts.
+    # plus those skipped as None, which `resume_skipped` counts. Under
+    # grad_accum checkpoints fall between windows, so the position is also
+    # the start of the next window, and `resume_steps` counts the epoch's
+    # windows (its loss is their mean).
     resume_partial = None
     resume_skipped = 0
+    resume_steps = None
     resume_metrics = None
     epoch_gen_state = None
     resume_rng = None
@@ -1125,6 +1362,18 @@ def train_loop(config: dict, ingredients: dict, dataset):
             py_sum, dev_sum = sums[_ddp_rank()] if _ddp_rank() < len(sums) else (0.0, None)
             resume_skipped = int(payload.get("epoch_skipped_batches") or 0)
             resume_partial = (float(py_sum), dev_sum, skip_batches - resume_skipped)
+            # A checkpoint from before grad_accum existed took one step per batch.
+            resume_steps = int(payload["epoch_steps"]) if "epoch_steps" in payload \
+                else resume_partial[2]
+            micro_step = int(payload["micro_step"]) if "micro_step" in payload else global_step
+            if hooks.steps is not None and "optimizer_steps" in payload:
+                hooks.steps = int(payload["optimizer_steps"])
+            if ema is not None:
+                if payload.get("ema") is None:
+                    raise RuntimeError(
+                        f"{loaded_from.name if loaded_from else 'the checkpoint'} holds no "
+                        "ema state, but this run averages one")
+                ema.load_state_dict(payload["ema"])
             metric_sums = payload.get("epoch_metric_sums") or []
             resume_metrics = (metric_sums[_ddp_rank()]
                               if _ddp_rank() < len(metric_sums) else None)
@@ -1162,7 +1411,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
         return due
 
     def _save_checkpoint(epoch_no: int, batch_no: int, partial_sum, gen_state,
-                         skipped: int = 0, metric_state=None):
+                         skipped: int = 0, metric_state=None, steps_in_epoch: int = 0):
         nonlocal last_saved_step, last_save_time
         if ddp:
             import torch.distributed as dist
@@ -1186,36 +1435,82 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 "world_size": world,
                 "step": global_step,
                 "epoch": epoch_no,
+                # The position in the epoch, in micro-batches (batches without
+                # grad_accum). Saves fall between windows, so it is also where
+                # the next window starts.
                 "batch_in_epoch": batch_no,
                 "epoch_loss_sums": sums,
                 # Of `batch_in_epoch`, the batches skipped as None (the same
                 # on every rank, which skip together).
                 "epoch_skipped_batches": skipped,
+                # The epoch's steps so far: its loss is their mean.
+                "epoch_steps": steps_in_epoch,
                 "epoch_metric_sums": metric_sums,
                 "epoch_generator": gen_state,
                 "rng": _rng_state(),
+                # Micro-batches trained in the run, and the optimizer steps the
+                # post-step hook counted (None when the optimizer has no hooks).
+                "micro_step": micro_step,
+                "optimizer_steps": hooks.steps,
             }
+            if ema is not None:
+                payload["ema"] = ema.state_dict()
             path = slot.save(payload, step=global_step, epoch=epoch_no)
             print(f"[trainer] checkpoint step {global_step}/{total_steps} -> {path.name}")
             status.relay("saved", path=str(path))
         last_saved_step = global_step
         last_save_time = time.monotonic()
 
+    def _kept_batches(batches, counts):
+        """The batches to train on, on the training device. `counts["seen"]`
+        counts the batches drawn in the epoch; a batch collate returned as None
+        is skipped and counted in `counts["skipped"]` under skip_none_batches,
+        and fails the run otherwise."""
+        for batch in batches:
+            counts["seen"] += 1
+            if skip_none:
+                none_here = batch is None
+                if ddp:
+                    # Every rank skips together, or the next gradient
+                    # all-reduce waits for a rank that skipped.
+                    import torch.distributed as dist
+                    flag = torch.tensor([1 if none_here else 0], device=rank_dev)
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                    none_here = bool(flag.item())
+                if none_here:
+                    counts["skipped"] += 1
+                    continue
+            elif batch is None:
+                raise RuntimeError(
+                    f"collate returned None for batch {counts['seen']} of "
+                    f"epoch {counts['epoch']}; set skip_none_batches to skip and count "
+                    "such batches")
+            yield _to_device(batch, counts["device"])
+
+    # Under DDP a window's micro-batches but its last skip the all-reduce.
+    no_sync = ddp and strategy == "ddp" and hasattr(model, "no_sync")
+    # A run resumed from a checkpoint taken at max_steps has nothing left.
+    stopped = max_steps is not None and global_step >= max_steps
+
     try:
         # Training loop
         for epoch in range(start_epoch, epochs + 1):
+            if stopped:
+                break
             # The LR for this epoch, set before it trains. Stepping only after
             # an epoch left epoch 1 at the optimizer's peak LR, so a warmup
-            # began by dropping from the peak, one epoch late. Every rank.
+            # began by dropping from the peak, one epoch late. Every rank. A
+            # per-step scheduler is stepped by its optimizer post-step hook.
             if scheduler is not None and not per_step_schedule:
                 scheduler.step(epoch)
 
             model.train()
             epoch_loss = 0.0
+            # Micro-batches trained (batches without grad_accum), and steps:
+            # batches without grad_accum, windows with it. The epoch's loss is
+            # the mean of its steps' losses.
             n_batches = 0
-            # Batches collate returned as None and the loop skipped
-            # (skip_none_batches); with n_batches, the position in the epoch.
-            n_skipped = 0
+            n_steps = 0
             epoch_metrics = _MetricSums()
             resuming = resume_partial is not None and epoch == start_epoch
 
@@ -1224,10 +1519,17 @@ def train_loop(config: dict, ingredients: dict, dataset):
             if resuming and generator is not None and epoch_gen_state is not None:
                 generator.set_state(epoch_gen_state)
             this_epoch_gen = generator.get_state() if generator is not None else None
+            # Batches collate returned as None and the loop skipped
+            # (skip_none_batches); with n_batches, the position in the epoch.
+            target_device = (rank_device if ddp
+                             else ("cpu" if device == "cpu" else device))
+            counts = {"seen": 0, "skipped": 0, "epoch": epoch, "device": target_device}
             if resuming:
                 sampler.skip = skip_batches * batch_size
                 epoch_loss, _, n_batches = resume_partial
-                n_skipped = resume_skipped
+                n_steps = resume_steps
+                counts["seen"] = skip_batches
+                counts["skipped"] = resume_skipped
                 epoch_metrics = _MetricSums(resume_metrics)
 
             # No exception is caught here. This loop used to catch every batch's
@@ -1236,8 +1538,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
             # checkpoint, and exited 0. A failed batch now fails the run. Under
             # DDP that is also the only safe choice: a rank that skips a batch
             # its peers train on deadlocks the next gradient all-reduce.
-            target_device = (rank_device if ddp
-                             else ("cpu" if device == "cpu" else device))
+            #
             # Losses accumulate on the device. `.item()` per batch forces a
             # host-device sync every step, stalling the queue of launched kernels
             # for a number that is only reported once per epoch.
@@ -1250,29 +1551,22 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 # After the iterator exists: creating it draws from the global RNG,
                 # which the interrupted run had already done before it saved.
                 _set_rng_state(resume_rng)
-            for batch in batches:
-                if skip_none:
-                    none_here = batch is None
-                    if ddp:
-                        # Every rank skips together, or the next gradient
-                        # all-reduce waits for a rank that skipped.
-                        import torch.distributed as dist
-                        flag = torch.tensor([1 if none_here else 0], device=rank_dev)
-                        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-                        none_here = bool(flag.item())
-                    if none_here:
-                        n_skipped += 1
-                        continue
-                elif batch is None:
-                    raise RuntimeError(
-                        f"collate returned None for batch {n_batches + n_skipped + 1} of "
-                        f"epoch {epoch}; set skip_none_batches to skip and count such "
-                        "batches")
-                batch = _to_device(batch, target_device)
+            # One unit per step: a batch, or under grad_accum a window of
+            # micro-batches (the epoch's last window possibly shorter).
+            for unit in _window_units(_kept_batches(batches, counts), grad_accum):
+                # The LR this step trains at, before a per-step scheduler moves it.
+                lr_now = _current_lr(optimizer)
                 # A step returns its loss, or {"loss": loss, **metrics}; the
                 # loss alone is the step's loss, the rest is logged beside it.
-                loss, step_metrics = _split_step_result(
-                    step_fn(model, optimizer, loss_fn, batch))
+                if window_form == "micro":
+                    hooks.last_norm = None
+                    loss, step_metrics = accumulate_window(
+                        model, optimizer, loss_fn, step_fn, unit, no_sync=no_sync)
+                    if hooks.last_norm is not None:
+                        step_metrics["grad_norm"] = hooks.last_norm.detach()
+                else:
+                    loss, step_metrics = _split_step_result(
+                        step_fn(model, optimizer, loss_fn, unit))
                 if hasattr(loss, "detach"):
                     step_loss = loss.detach()
                     device_loss_sum = (step_loss if device_loss_sum is None
@@ -1282,7 +1576,10 @@ def train_loop(config: dict, ingredients: dict, dataset):
                     epoch_loss += step_loss
                 if step_metrics:
                     epoch_metrics.add(step_metrics)
-                n_batches += 1
+                n_micro = len(unit) if grad_accum is not None else 1
+                n_batches += n_micro
+                micro_step += n_micro
+                n_steps += 1
                 global_step += 1
                 if log_every > 0 and global_step % log_every == 0:
                     value = float(step_loss.item() if hasattr(step_loss, "item") else step_loss)
@@ -1294,18 +1591,25 @@ def train_loop(config: dict, ingredients: dict, dataset):
                         value = t.item() / world
                         values = _mean_across_ranks(values)
                     if _is_rank0():
-                        emit({"step": global_step, "loss": value, "epoch": epoch, **values},
-                             kind="step")
+                        record = {"step": global_step, "loss": value, "epoch": epoch, **values}
+                        if log_step_lr and lr_now is not None:
+                            record["lr"] = lr_now
+                        emit(record, kind="step")
                         line = f"[trainer] step {global_step}/{total_steps} loss={value:.4f}"
                         print(f"{line} {_format_metrics(values)}" if values else line)
-                        _report_step(global_step, total_steps, value,
-                                     _current_lr(optimizer), _vram_mb(rank_dev))
+                        _report_step(global_step, total_steps, value, lr_now,
+                                     _vram_mb(rank_dev))
                         _report_step_metrics(global_step, total_steps, values)
                 if slot is not None and _checkpoint_due():
                     partial = (epoch_loss, device_loss_sum.detach().to("cpu").clone()
                                if device_loss_sum is not None else None)
-                    _save_checkpoint(epoch, n_batches + n_skipped, partial, this_epoch_gen,
-                                     n_skipped, epoch_metrics.state())
+                    _save_checkpoint(epoch, n_batches + counts["skipped"], partial,
+                                     this_epoch_gen, counts["skipped"], epoch_metrics.state(),
+                                     n_steps)
+                if max_steps is not None and global_step >= max_steps:
+                    stopped = True
+                    break
+            n_skipped = counts["skipped"]
             if device_loss_sum is not None:
                 epoch_loss += device_loss_sum.item()
 
@@ -1316,7 +1620,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
                     f"epoch {epoch} ran zero batches; the dataset yielded nothing "
                     f"to train on for this rank{skipped}")
 
-            avg_loss = epoch_loss / n_batches
+            avg_loss = epoch_loss / n_steps
             metric_means = epoch_metrics.means()
 
             # Reduce avg_loss across DDP ranks for consistent reporting
@@ -1336,6 +1640,8 @@ def train_loop(config: dict, ingredients: dict, dataset):
                     "n_batches": n_batches,
                     "rank": _ddp_rank(),
                 }
+                if grad_accum is not None:
+                    metrics["n_steps"] = n_steps
                 if scheduler is not None and hasattr(scheduler, 'get_last_lr'):
                     metrics["lr"] = scheduler.get_last_lr()[0]
                 # The step's metrics as epoch means, and the skipped batches.
@@ -1352,11 +1658,19 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 print(f"{line} {_format_metrics(extra)}" if extra else line)
                 _report_epoch(epoch, epochs, avg_loss, extra)
                 final_loss = avg_loss
+            if stopped and _is_rank0():
+                print(f"[trainer] stopped at max_steps={max_steps} in epoch {epoch} "
+                      f"(batch {n_batches + n_skipped}/{batches_per_epoch})")
     finally:
         # Stop the heartbeat however the loop ends. After a failure the marker
         # keeps the last durable step, so the next attempt can resume from it.
         if slot is not None and _is_rank0():
             slot.stop_heartbeat()
+        # The optimizer outlives the loop in a caller's hands; its hooks do not.
+        hooks.remove()
+
+    if _is_rank0() and hooks.steps is not None and (log_step_lr or ema is not None):
+        print(f"[trainer] {hooks.steps} optimizer steps over {micro_step} batches")
 
     # A per-step schedule sized for a different number of optimizer steps than
     # the run took (a custom step function that accumulates, say) ended early
@@ -1406,6 +1720,20 @@ def train_loop(config: dict, ingredients: dict, dataset):
             save_fn({"model": model_state}, str(ckpt_path))
         print(f"[trainer] checkpoint saved to {ckpt_path}")
         status.relay("saved", path=str(ckpt_path))
+        if ema is not None:
+            # The averaged weights beside the trained ones, as model.pt holds
+            # them. An AveragedModel that does not average buffers keeps the
+            # copies it was built with, so its buffers (running statistics)
+            # are taken from the trained model instead.
+            ema_state = ema.module.state_dict()
+            if not getattr(ema, "use_buffers", False):
+                live = dict(base_model.named_buffers())
+                for name, _ in ema.module.named_buffers():
+                    if name in live:
+                        ema_state[name] = live[name]
+            ema_path = output_dir / "ema.pt"
+            save_fn({"model": ema_state}, str(ema_path))
+            print(f"[trainer] EMA weights saved to {ema_path}")
 
         # Also save in HuggingFace format if possible. FSDP's sharded module
         # can't `save_pretrained` directly (params are DTensors); skip it —

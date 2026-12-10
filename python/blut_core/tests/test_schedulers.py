@@ -2,6 +2,10 @@
 
 The schedule tests need no torch: a scheduler only writes `param_groups`. The
 last test runs the real training loop, which does.
+
+Epoch mode is pinned bit for bit: `GOLDEN_EPOCH_TRACES` are the LRs the epoch
+schedulers wrote at 1c7e914, before grad_accum, max_steps and the optimizer
+hooks existed, as `float.hex` strings.
 """
 from __future__ import annotations
 
@@ -84,3 +88,59 @@ def test_the_training_loop_trains_each_epoch_at_its_scheduled_lr(tmp_path):
     }
     trainer.train_loop(config, ingredients, [{"x": i} for i in range(4)])  # 2 steps per epoch
     assert seen == pytest.approx([0.5, 0.5, 1.0, 1.0, 1.0, 1.0])
+
+
+# ---------------------------------------------------------------------------
+# Epoch mode is bit-identical
+# ---------------------------------------------------------------------------
+
+GOLDEN_EPOCH_TRACES = [
+    ('cosine', 0.001, {'total_epochs': 8, 'warmup_epochs': 2, 'min_lr': 1e-05, 'warmup_start_lr': 1e-06}, [
+        '0x1.0667f90d9d778p-11', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.e984c0fdccda7p-11', '0x1.8a86d71f36263p-11', '0x1.08c3f3e0370cep-11',
+        '0x1.0e0221426fe74p-12', '0x1.4019361509fa8p-14',
+    ]),
+    ('cosine', 0.0003, {'total_epochs': 5}, [
+        '0x1.f75104d551d68p-15', '0x1.f75104d551d68p-14', '0x1.797cc39ffd60ep-13',
+        '0x1.f75104d551d68p-13', '0x1.3a92a30553261p-12',
+    ]),
+    ('linear', 0.0002, {'total_epochs': 7, 'warmup_epochs': 3, 'min_lr': 1e-06}, [
+        '0x1.179ec9cbd821ep-14', '0x1.179ec9cbd821ep-13', '0x1.a36e2eb1c432dp-13',
+        '0x1.a36e2eb1c432dp-13', '0x1.3b18dac258d58p-13', '0x1.a5870da5daf08p-14',
+        '0x1.a9b8cb8e086bcp-15',
+    ]),
+    ('constant', 0.001, {'warmup_epochs': 4, 'warmup_start_lr': 1e-05}, [
+        '0x1.0e0221426fe72p-12', '0x1.08c3f3e0370cep-11', '0x1.8a86d71f36263p-11',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+    ]),
+    ('constant', 0.0007, {}, [
+        '0x1.2599ed7c6fbd3p-13', '0x1.2599ed7c6fbd3p-12', '0x1.b866e43aa79bbp-12',
+    ]),
+    ('wsd', 0.001, {'total_epochs': 20, 'peak_lr': 0.001}, [
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10', '0x1.0624dd2f1a9fcp-10',
+        '0x1.0667f90d9d778p-11', '0x1.0c6f7a0b5ed8dp-20',
+    ]),
+    ('wsd', 0.0005, {'total_epochs': 12, 'peak_lr': 0.0005, 'warmup_kind': 'linear', 'decay_frac': 0.25}, [
+        '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11',
+        '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11',
+        '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11', '0x1.0624dd2f1a9fcp-11',
+        '0x1.897a67a52ac76p-12', '0x1.07b784662bae2p-13', '0x1.0c6f7a0b5ed8dp-20',
+    ]),
+]
+
+
+@pytest.mark.parametrize("name,peak,config,golden", GOLDEN_EPOCH_TRACES)
+def test_epoch_mode_writes_exactly_the_lrs_it_always_wrote(name, peak, config, golden):
+    # Two groups without multipliers: both get the schedule's LR, unchanged.
+    opt = types.SimpleNamespace(param_groups=[{"lr": peak}, {"lr": peak}])
+    sched = build_ingredient("scheduler", name, config, optimizer=opt)
+    assert getattr(sched, "interval", "epoch") == "epoch"
+    for epoch, want in enumerate(golden, 1):
+        sched.step(epoch)
+        assert [g["lr"].hex() for g in opt.param_groups] == [want, want], (name, epoch)
+        assert [x.hex() for x in sched.get_last_lr()] == [want, want]
