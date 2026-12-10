@@ -147,6 +147,26 @@ def test_resume_continues_the_step_count_the_losses_and_the_weights(tmp_path, mo
     assert marker["attempt_id"] == "job-1/a/2"
 
 
+def test_a_per_step_schedule_resumes_where_it_stopped(tmp_path, monkeypatch):
+    # The LR changes every step, so weights only match the uninterrupted run
+    # if the resumed schedule continues from step 12, not from 0.
+    sched = {"kind": "scheduler", "name": "per_step",
+             "config": {"schedule": "cosine", "warmup_ratio": 0.2}}
+    monkeypatch.delenv(ENV_CHECKPOINT_DIR, raising=False)
+    base_losses = []
+    base_weights = _run(tmp_path / "baseline", base_losses, [], scheduler=sched)
+    slot_dir = tmp_path / "slot"
+    _slot_env(monkeypatch, slot_dir, resume=False, attempt="job-1/a/1")
+    first = []
+    with pytest.raises(Crash):
+        _run(tmp_path / "a1", first, [], crash_at=14, scheduler=sched)
+    _slot_env(monkeypatch, slot_dir, resume=True, attempt="job-1/a/2")
+    second = []
+    weights = _run(tmp_path / "a2", second, [], scheduler=sched)
+    assert first[:12] + second == base_losses
+    _same_weights(weights, base_weights)
+
+
 def test_a_corrupt_newest_checkpoint_falls_back_to_the_previous_one(tmp_path, monkeypatch, capsys):
     base_losses, _, base_weights = _baseline(tmp_path, monkeypatch)
     slot_dir = tmp_path / "slot"
