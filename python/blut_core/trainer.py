@@ -1071,6 +1071,20 @@ def train_loop(config: dict, ingredients: dict, dataset):
     rank_dev = rank_device if ddp else ("cpu" if device == "cpu" else device)
     batches_per_epoch = len(dataloader)
     total_steps = batches_per_epoch * epochs
+    # A per-step schedule learns the run's length here, before a resume loads
+    # its state. Its count is optimizer steps: the gradient_accumulation step
+    # steps once per `accumulation_steps` batches, carried across epochs.
+    per_step_schedule = getattr(scheduler, "interval", "epoch") == "step"
+    if per_step_schedule:
+        optimizer_steps = total_steps
+        step_cfg = config.get("step") or {}
+        if step_cfg.get("name") == "gradient_accumulation":
+            accum = int((step_cfg.get("config") or {}).get("accumulation_steps", 4))
+            optimizer_steps = total_steps // accum
+        scheduler.bind(optimizer_steps)
+        if _is_rank0():
+            print(f"[trainer] per-step {scheduler.schedule} schedule: "
+                  f"{scheduler.warmup_steps} warmup of {scheduler.total_steps} steps")
     every_steps = int(config.get("checkpoint_every_steps") or 0)
     every_secs = float(config.get("checkpoint_every_secs") or 600)
     log_every = int(config.get("log_every_steps") or 0)
@@ -1193,7 +1207,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
             # The LR for this epoch, set before it trains. Stepping only after
             # an epoch left epoch 1 at the optimizer's peak LR, so a warmup
             # began by dropping from the peak, one epoch late. Every rank.
-            if scheduler is not None:
+            if scheduler is not None and not per_step_schedule:
                 scheduler.step(epoch)
 
             model.train()
@@ -1343,6 +1357,15 @@ def train_loop(config: dict, ingredients: dict, dataset):
         # keeps the last durable step, so the next attempt can resume from it.
         if slot is not None and _is_rank0():
             slot.stop_heartbeat()
+
+    # A per-step schedule sized for a different number of optimizer steps than
+    # the run took (a custom step function that accumulates, say) ended early
+    # or never decayed: say so beside the result.
+    if per_step_schedule and _is_rank0() \
+            and scheduler.steps_taken != scheduler.total_steps:
+        print(f"[trainer] warning: the per-step schedule took {scheduler.steps_taken} "
+              f"of its {scheduler.total_steps} steps; set the scheduler's total_steps "
+              "to the optimizer steps this run takes")
 
     # A final step checkpoint, so an output the engine never got to commit is
     # recovered by resuming at the last step instead of training again.

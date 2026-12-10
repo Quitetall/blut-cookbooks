@@ -199,3 +199,29 @@ def _wsd():
         name="wsd", kind="scheduler", config_cls=WsdConfig,
         build=_build_wsd,
     )
+
+
+# ---- Per optimizer step (see per_step.py) --------------------------------
+@dataclass(frozen=True)
+class PerStepConfig:
+    """`schedule` is linear, cosine, constant or constant_with_warmup, as in
+    `transformers.get_scheduler`. `total_steps` defaults to the optimizer
+    steps of the run, which the trainer counts once the data loader exists."""
+    schedule: str = "linear"
+    warmup_ratio: float = 0.0
+    warmup_steps: Optional[int] = None
+    total_steps: Optional[int] = None
+
+
+def _build_per_step(cfg: PerStepConfig, optimizer):
+    from blut_core.ingredients.scheduler.per_step import PerStepScheduler
+    return PerStepScheduler(
+        optimizer, cfg.schedule, cfg.warmup_ratio, cfg.warmup_steps, cfg.total_steps)
+
+
+@register_ingredient
+def _per_step():
+    return IngredientSpec(
+        name="per_step", kind="scheduler", config_cls=PerStepConfig,
+        build=_build_per_step,
+    )
