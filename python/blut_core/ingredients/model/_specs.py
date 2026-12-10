@@ -1,8 +1,9 @@
 """Generic model ingredient specs.
 
 Provides model loaders for common patterns: HuggingFace pretrained models,
-custom PyTorch modules, and LoRA adapters. Domain cookbooks override with
-their own architectures (e.g. LamQuant's JointCodec).
+custom PyTorch modules, LoRA adapters, and a LoRA over an image-text
+(vision-language) model. Domain cookbooks override with their own
+architectures (e.g. LamQuant's JointCodec).
 """
 from __future__ import annotations
 
@@ -134,6 +135,53 @@ def _lora_adapter():
         name="lora_adapter", kind="model", config_cls=LoraAdapterConfig,
         cache_relevant=True,
         build=_build_lora_adapter,
+        requires=("pkg:peft", "pkg:transformers"),
+    )
+
+
+# ---- LoRA over an image-text model (see blut_core.image_text) -------------
+@dataclass(frozen=True)
+class HfImageTextLoraConfig:
+    base_model: str                     # snapshot directory (read offline) or hub id
+    base_sha256: Optional[str] = None   # sha256 of the snapshot's model.safetensors
+    dtype: str = "bfloat16"             # "float32", "float16", "bfloat16"
+    lora_rank: int = 8
+    lora_alpha: int = 16
+    lora_dropout: float = 0.0
+    lora_target_regex: Optional[str] = None  # default: the architecture's (image_text.LORA_TARGET_REGEX)
+    modules_to_save: tuple = ()         # heads trained whole beside the LoRA, e.g. ["lm_head"]
+    trainable_token_indices: Optional[dict] = None  # {"embed_tokens"|"lm_head": [ids] | {start, end}}
+    attn_implementation: Optional[str] = None  # "sdpa", "eager", ...
+
+    def __post_init__(self):
+        if isinstance(self.modules_to_save, str) or not all(
+                isinstance(m, str) for m in self.modules_to_save):
+            raise ValueError(
+                f"modules_to_save must be a list of module names, got {self.modules_to_save!r}")
+        object.__setattr__(self, "modules_to_save", tuple(self.modules_to_save))
+        if self.trainable_token_indices is not None and not isinstance(
+                self.trainable_token_indices, dict):
+            raise ValueError("trainable_token_indices must be an object")
+
+
+def _build_hf_image_text_lora(cfg: HfImageTextLoraConfig):
+    """Return a peft LoRA model over `AutoModelForImageTextToText`; only the
+    LoRA matrices (and the named heads and token rows) train."""
+    from blut_core.image_text import load_image_text_lora
+    return load_image_text_lora(
+        cfg.base_model, base_sha256=cfg.base_sha256, dtype=cfg.dtype,
+        lora_rank=cfg.lora_rank, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
+        lora_target_regex=cfg.lora_target_regex, modules_to_save=cfg.modules_to_save,
+        trainable_token_indices=cfg.trainable_token_indices,
+        attn_implementation=cfg.attn_implementation)
+
+
+@register_ingredient
+def _hf_image_text_lora():
+    return IngredientSpec(
+        name="hf_image_text_lora", kind="model", config_cls=HfImageTextLoraConfig,
+        cache_relevant=True,
+        build=_build_hf_image_text_lora,
         requires=("pkg:peft", "pkg:transformers"),
     )
 
