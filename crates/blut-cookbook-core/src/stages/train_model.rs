@@ -121,6 +121,47 @@ pub struct Args {
     /// needs it, instead of reading every row into memory first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset_lazy: Option<bool>,
+    /// Stop after this many steps: optimizer steps (windows) with
+    /// `grad_accum`, batches without it. The run may not ask for more steps
+    /// than its epochs hold, and a per-step scheduler is sized to it. Unset:
+    /// every epoch runs to its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// Accumulate gradients over this many batches per optimizer step. Each
+    /// batch's loss is divided by its window's length (an epoch's last,
+    /// shorter window by its own), and the optimizer steps once per window;
+    /// steps, checkpoints and schedulers then count windows. Needs a step
+    /// that takes a window: `standard`, `token_weighted`, or a `python` step
+    /// that declares one. Unset: one optimizer step per batch, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad_accum: Option<u32>,
+    /// An exponential moving average of the weights (an `ema` ingredient,
+    /// e.g. `{"kind": "ema", "name": "exponential", "config": {"decay":
+    /// 0.999}}`), updated after every optimizer step and written to
+    /// `ema.pt` beside `model.pt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema: Option<IngredientCfg>,
+}
+
+/// The optimizer-step options (`max_steps`, `grad_accum`, `ema`), as
+/// `train_config.json` entries. Like the contract v2 options, only the ones
+/// that are set are written, so a run that sets none keeps its config and its
+/// checkpoint fingerprint.
+fn step_options(args: &Args) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(n) = args.max_steps {
+        out.push(("max_steps", n.into()));
+    }
+    if let Some(n) = args.grad_accum {
+        out.push(("grad_accum", n.into()));
+    }
+    if let Some(ema) = &args.ema {
+        out.push((
+            "ema",
+            serde_json::to_value(ema).expect("an IngredientCfg serializes"),
+        ));
+    }
+    out
 }
 
 /// The trainer contract v2 options, as `train_config.json` keys. Only the
@@ -148,6 +189,35 @@ fn check_args(args: &Args) -> Result<(), StageError> {
              returns a None batch, so without one it would skip nothing"
                 .into(),
         ));
+    }
+    check_step_options(args)
+}
+
+/// Refuse optimizer-step options that cannot run: a zero `max_steps` or
+/// `grad_accum`, `grad_accum` beside a step that accumulates on its own, an
+/// `ema` that is not an `ema` ingredient. The trainer checks the rest (the
+/// step's window form, `max_steps` against the epochs) once it has the data.
+fn check_step_options(args: &Args) -> Result<(), StageError> {
+    if args.max_steps == Some(0) {
+        return Err(StageError::BadInput("max_steps must be at least 1".into()));
+    }
+    if args.grad_accum == Some(0) {
+        return Err(StageError::BadInput("grad_accum must be at least 1".into()));
+    }
+    if args.grad_accum.is_some() && args.step.name == "gradient_accumulation" {
+        return Err(StageError::BadInput(
+            "grad_accum and the gradient_accumulation step both accumulate \
+             gradients; use grad_accum with the standard step"
+                .into(),
+        ));
+    }
+    if let Some(ema) = &args.ema
+        && ema.kind != "ema"
+    {
+        return Err(StageError::BadInput(format!(
+            "ema must be an ema ingredient (kind \"ema\"), got kind {:?}",
+            ema.kind
+        )));
     }
     Ok(())
 }
@@ -475,6 +545,9 @@ fn trainer_config(
     for (key, value) in contract_v2_options(args) {
         config[key] = value.into();
     }
+    for (key, value) in step_options(args) {
+        config[key] = value;
+    }
     config
 }
 
@@ -666,9 +739,90 @@ mod tests {
             "shuffle",
             "skip_none_batches",
             "dataset_lazy",
+            "max_steps",
+            "grad_accum",
+            "ema",
         ] {
             assert!(v.get(key).is_none(), "{key} serialized while unset");
         }
+    }
+
+    /// The optimizer-step options round-trip when set and reach
+    /// `train_config.json` only then (the unset key list is pinned by
+    /// `contract_v2_options_reach_the_trainer_only_when_set`).
+    #[test]
+    fn step_options_reach_the_trainer_only_when_set() {
+        let dataset = std::path::Path::new("/data/train.jsonl");
+        let out = std::path::Path::new("/stage/checkpoint");
+        let unset = trainer_config(dataset, out, &minimal_args());
+        for key in ["max_steps", "grad_accum", "ema"] {
+            assert!(unset.get(key).is_none(), "{key} written while unset");
+        }
+
+        let mut args = minimal_args();
+        args.max_steps = Some(200);
+        args.grad_accum = Some(8);
+        args.ema = Some(IngredientCfg {
+            kind: "ema".into(),
+            name: "exponential".into(),
+            config: serde_json::json!({"decay": 0.999}),
+        });
+        let json = serde_json::to_value(&args).unwrap();
+        assert_eq!(json["max_steps"], 200);
+        assert_eq!(json["grad_accum"], 8);
+        assert_eq!(json["ema"]["name"], "exponential");
+        let back: Args = serde_json::from_value(json).unwrap();
+        assert_eq!((back.max_steps, back.grad_accum), (Some(200), Some(8)));
+        assert_eq!(
+            back.ema.as_ref().map(|e| e.name.as_str()),
+            Some("exponential")
+        );
+
+        let config = trainer_config(dataset, out, &args);
+        assert_eq!(config["max_steps"], 200);
+        assert_eq!(config["grad_accum"], 8);
+        assert_eq!(
+            config["ema"],
+            serde_json::json!({"kind": "ema", "name": "exponential", "config": {"decay": 0.999}})
+        );
+    }
+
+    /// Options that cannot run are refused before the stage waits for a GPU.
+    #[tokio::test]
+    async fn unrunnable_step_options_are_refused() {
+        let refused = |args: Args, needle: &'static str| async move {
+            for r in [
+                TrainModel.preflight(&args).await,
+                TrainModelOnSplit.preflight(&args).await,
+            ] {
+                assert!(
+                    matches!(&r, Err(StageError::BadInput(m)) if m.contains(needle)),
+                    "expected {needle:?}, got {r:?}"
+                );
+            }
+        };
+        let mut a = minimal_args();
+        a.max_steps = Some(0);
+        refused(a, "max_steps must be at least 1").await;
+        let mut a = minimal_args();
+        a.grad_accum = Some(0);
+        refused(a, "grad_accum must be at least 1").await;
+        let mut a = minimal_args();
+        a.grad_accum = Some(4);
+        a.step.name = "gradient_accumulation".into();
+        refused(a, "both accumulate").await;
+        let mut a = minimal_args();
+        a.ema = Some(IngredientCfg {
+            kind: "scheduler".into(),
+            name: "exponential".into(),
+            config: serde_json::json!({}),
+        });
+        refused(a, "ema must be an ema ingredient").await;
+
+        let mut ok = minimal_args();
+        ok.max_steps = Some(1);
+        ok.grad_accum = Some(1);
+        TrainModel.preflight(&ok).await.unwrap();
     }
 
     /// The trainer contract v2 options round-trip when set, either way, and
