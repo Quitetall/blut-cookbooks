@@ -106,6 +106,50 @@ pub struct Args {
     /// blocks and every other model the rows as a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collate: Option<String>,
+    /// Draw each epoch's batches in a fresh random order (`true`, what the
+    /// trainer does when unset) or in the dataset's order (`false`), for a
+    /// run compared step by step with another training loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<bool>,
+    /// Skip a batch that `collate` returns as `None` (rows it cannot use,
+    /// such as rows too long for the model), count it, and report the count
+    /// at the end of the epoch. Unset or `false`, such a batch fails the run.
+    /// Needs `collate`: the stock collates never return `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_none_batches: Option<bool>,
+    /// Index the JSONL dataset by line offset and read each row when a batch
+    /// needs it, instead of reading every row into memory first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_lazy: Option<bool>,
+}
+
+/// The trainer contract v2 options, as `train_config.json` keys. Only the
+/// options that are set are written, so the config of a run that sets none
+/// (and with it the checkpoint fingerprint the trainer derives from it) is
+/// what it was before they existed.
+fn contract_v2_options(args: &Args) -> Vec<(&'static str, bool)> {
+    [
+        ("shuffle", args.shuffle),
+        ("skip_none_batches", args.skip_none_batches),
+        ("dataset_lazy", args.dataset_lazy),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|v| (key, v)))
+    .collect()
+}
+
+/// Everything checked before the trainer starts: the user code (see
+/// [`check_user_code`]) and options that would do nothing.
+fn check_args(args: &Args) -> Result<(), StageError> {
+    check_user_code(args)?;
+    if args.skip_none_batches == Some(true) && args.collate.is_none() {
+        return Err(StageError::BadInput(
+            "skip_none_batches needs a collate target: only a user collate \
+             returns a None batch, so without one it would skip nothing"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether these arguments run user code: a `python` model, loss or step
@@ -278,7 +322,7 @@ impl Stage for TrainModel {
 
     /// User code is checked before the stage waits for a GPU.
     async fn preflight(&self, args: &Args) -> Result<(), StageError> {
-        check_user_code(args)
+        check_args(args)
     }
 
     async fn run(
@@ -312,7 +356,7 @@ async fn train(
                 .into(),
         ));
     }
-    check_user_code(args)?;
+    check_args(args)?;
     if !input.path.exists() {
         return Err(StageError::BadInput(format!(
             "dataset not found: {}",
@@ -327,28 +371,7 @@ async fn train(
     })?;
 
     // Write ingredient config JSON
-    let config = serde_json::json!({
-        "dataset_path": input.path,
-        "output_dir": output_dir,
-        "model": args.model,
-        "optimizer": args.optimizer,
-        "scheduler": args.scheduler,
-        "loss": args.loss,
-        "step": args.step,
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "seed": args.seed,
-        "device": args.device,
-        "lora_rank": args.lora_rank,
-        "parallel_strategy": args.parallel_strategy,
-        "text_field": args.text_field,
-        "max_seq_len": args.max_seq_len,
-        "checkpoint_every_steps": args.checkpoint_every_steps,
-        "checkpoint_every_secs": args.checkpoint_every_secs,
-        "log_every_steps": args.log_every_steps,
-        "code_dirs": args.code_dirs,
-        "collate": args.collate,
-    });
+    let config = trainer_config(&input.path, &output_dir, args);
     let config_path = ctx.stage_dir.join("train_config.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).map_err(
         |source| StageError::Io {
@@ -419,6 +442,40 @@ async fn train(
         content_hash,
         final_loss: *reported_loss.lock().unwrap_or_else(|p| p.into_inner()),
     })
+}
+
+/// The `train_config.json` the trainer reads for one run.
+fn trainer_config(
+    dataset: &std::path::Path,
+    output_dir: &std::path::Path,
+    args: &Args,
+) -> serde_json::Value {
+    let mut config = serde_json::json!({
+        "dataset_path": dataset,
+        "output_dir": output_dir,
+        "model": args.model,
+        "optimizer": args.optimizer,
+        "scheduler": args.scheduler,
+        "loss": args.loss,
+        "step": args.step,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "seed": args.seed,
+        "device": args.device,
+        "lora_rank": args.lora_rank,
+        "parallel_strategy": args.parallel_strategy,
+        "text_field": args.text_field,
+        "max_seq_len": args.max_seq_len,
+        "checkpoint_every_steps": args.checkpoint_every_steps,
+        "checkpoint_every_secs": args.checkpoint_every_secs,
+        "log_every_steps": args.log_every_steps,
+        "code_dirs": args.code_dirs,
+        "collate": args.collate,
+    });
+    for (key, value) in contract_v2_options(args) {
+        config[key] = value.into();
+    }
+    config
 }
 
 /// The trainer process for one attempt, as a command line and its extra
@@ -528,7 +585,7 @@ impl Stage for TrainModelOnSplit {
     }
 
     async fn preflight(&self, args: &Args) -> Result<(), StageError> {
-        check_user_code(args)
+        check_args(args)
     }
 
     async fn run(
@@ -606,9 +663,106 @@ mod tests {
             "code_dirs",
             "code_sha256",
             "collate",
+            "shuffle",
+            "skip_none_batches",
+            "dataset_lazy",
         ] {
             assert!(v.get(key).is_none(), "{key} serialized while unset");
         }
+    }
+
+    /// The trainer contract v2 options round-trip when set, either way, and
+    /// reach `train_config.json` only then: a run that sets none keeps the
+    /// config (and the checkpoint fingerprint) it had before they existed.
+    #[test]
+    fn contract_v2_options_reach_the_trainer_only_when_set() {
+        let dataset = std::path::Path::new("/data/train.jsonl");
+        let out = std::path::Path::new("/stage/checkpoint");
+        let unset = trainer_config(dataset, out, &minimal_args());
+        let mut unset_keys: Vec<&String> = unset.as_object().unwrap().keys().collect();
+        unset_keys.sort();
+        assert_eq!(
+            unset_keys,
+            [
+                "batch_size",
+                "checkpoint_every_secs",
+                "checkpoint_every_steps",
+                "code_dirs",
+                "collate",
+                "dataset_path",
+                "device",
+                "epochs",
+                "log_every_steps",
+                "lora_rank",
+                "loss",
+                "max_seq_len",
+                "model",
+                "optimizer",
+                "output_dir",
+                "parallel_strategy",
+                "scheduler",
+                "seed",
+                "step",
+                "text_field",
+            ],
+            "the keys a run without the options has always written"
+        );
+
+        for value in [true, false] {
+            let mut args = minimal_args();
+            args.shuffle = Some(value);
+            args.skip_none_batches = Some(value);
+            args.dataset_lazy = Some(value);
+            args.collate = Some("pkg.data:collate".into());
+            let json = serde_json::to_value(&args).unwrap();
+            for key in ["shuffle", "skip_none_batches", "dataset_lazy"] {
+                assert_eq!(json[key], value, "{key} serialized");
+            }
+            let back: Args = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                (back.shuffle, back.skip_none_batches, back.dataset_lazy),
+                (Some(value), Some(value), Some(value))
+            );
+            let config = trainer_config(dataset, out, &args);
+            for key in ["shuffle", "skip_none_batches", "dataset_lazy"] {
+                assert_eq!(config[key], value, "{key} in the trainer config");
+            }
+        }
+    }
+
+    /// A typo'd value is refused when the arguments are read, not at the
+    /// Python boundary.
+    #[test]
+    fn contract_v2_options_are_booleans() {
+        let mut json = serde_json::to_value(minimal_args()).unwrap();
+        json["shuffle"] = "false".into();
+        assert!(serde_json::from_value::<Args>(json).is_err());
+    }
+
+    /// Without a user collate nothing returns a None batch, so the option
+    /// would do nothing; it is refused before the stage waits for a GPU.
+    #[tokio::test]
+    async fn skip_none_batches_without_a_collate_is_refused() {
+        let mut args = minimal_args();
+        args.skip_none_batches = Some(true);
+        for r in [
+            TrainModel.preflight(&args).await,
+            TrainModelOnSplit.preflight(&args).await,
+        ] {
+            assert!(
+                matches!(&r, Err(StageError::BadInput(m)) if m.contains("needs a collate")),
+                "got {r:?}"
+            );
+        }
+        args.skip_none_batches = Some(false);
+        TrainModel.preflight(&args).await.unwrap();
+
+        let code = user_code();
+        let sha = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        let mut args = python_loss_args(code.path(), Some(sha));
+        args.collate = Some("pkg.losses:make_loss".into());
+        args.skip_none_batches = Some(true);
+        TrainModel.preflight(&args).await.unwrap();
     }
 
     #[test]
@@ -682,6 +836,77 @@ mod tests {
             "{:?}",
             launch.cmdline
         );
+    }
+
+    /// Arguments as existing plans, recipes and tests write them, each with
+    /// the canonical JSON the engine keys its cache on, recorded at 869885d,
+    /// before the trainer contract v2 fields existed. A new field that
+    /// serialized while unset would move every one of these keys.
+    const EXISTING_ARGS: &[(&str, &str)] = &[
+        (
+            r#"{"model":{"kind":"model","name":"from_pretrained","config":{}},
+                "optimizer":{"kind":"optimizer","name":"adamw","config":{}},
+                "scheduler":{"kind":"scheduler","name":"constant","config":{}},
+                "loss":{"kind":"loss","name":"causal_lm","config":{}},
+                "epochs":1}"#,
+            r#"{"batch_size":32,"device":"cuda","epochs":1,"lora_rank":null,"loss":{"config":{},"kind":"loss","name":"causal_lm"},"model":{"config":{},"kind":"model","name":"from_pretrained"},"nnodes":1,"nproc_per_node":1,"optimizer":{"config":{},"kind":"optimizer","name":"adamw"},"parallel_strategy":"ddp","scheduler":{"config":{},"kind":"scheduler","name":"constant"},"seed":42,"step":{"config":{},"kind":"step","name":"standard"}}"#,
+        ),
+        (
+            r#"{"model":{"kind":"model","name":"from_pretrained","config":{}},
+                "optimizer":{"kind":"optimizer","name":"adamw","config":{}},
+                "scheduler":{"kind":"scheduler","name":"constant","config":{}},
+                "loss":{"kind":"loss","name":"causal_lm","config":{}},
+                "epochs":1,"device":"cpu","log_every_steps":1}"#,
+            r#"{"batch_size":32,"device":"cpu","epochs":1,"log_every_steps":1,"lora_rank":null,"loss":{"config":{},"kind":"loss","name":"causal_lm"},"model":{"config":{},"kind":"model","name":"from_pretrained"},"nnodes":1,"nproc_per_node":1,"optimizer":{"config":{},"kind":"optimizer","name":"adamw"},"parallel_strategy":"ddp","scheduler":{"config":{},"kind":"scheduler","name":"constant"},"seed":42,"step":{"config":{},"kind":"step","name":"standard"}}"#,
+        ),
+        (
+            r#"{"model":{"kind":"model","name":"custom_module","config":{}},
+                "optimizer":{"kind":"optimizer","name":"adamw","config":{}},
+                "scheduler":{"kind":"scheduler","name":"constant","config":{}},
+                "loss":{"kind":"loss","name":"mse","config":{}},
+                "epochs":1,"device":"cpu","log_every_steps":1}"#,
+            r#"{"batch_size":32,"device":"cpu","epochs":1,"log_every_steps":1,"lora_rank":null,"loss":{"config":{},"kind":"loss","name":"mse"},"model":{"config":{},"kind":"model","name":"custom_module"},"nnodes":1,"nproc_per_node":1,"optimizer":{"config":{},"kind":"optimizer","name":"adamw"},"parallel_strategy":"ddp","scheduler":{"config":{},"kind":"scheduler","name":"constant"},"seed":42,"step":{"config":{},"kind":"step","name":"standard"}}"#,
+        ),
+        (
+            r#"{"model":{"kind":"model","name":"from_pretrained","config":{}},
+                "optimizer":{"kind":"optimizer","name":"adamw","config":{}},
+                "scheduler":{"kind":"scheduler","name":"constant","config":{}},
+                "loss":{"kind":"loss","name":"cross_entropy","config":{}},
+                "epochs":1,"nproc_per_node":2,"parallel_strategy":"fsdp"}"#,
+            r#"{"batch_size":32,"device":"cuda","epochs":1,"lora_rank":null,"loss":{"config":{},"kind":"loss","name":"cross_entropy"},"model":{"config":{},"kind":"model","name":"from_pretrained"},"nnodes":1,"nproc_per_node":2,"optimizer":{"config":{},"kind":"optimizer","name":"adamw"},"parallel_strategy":"fsdp","scheduler":{"config":{},"kind":"scheduler","name":"constant"},"seed":42,"step":{"config":{},"kind":"step","name":"standard"}}"#,
+        ),
+        (
+            r#"{"model":{"kind":"model","name":"python",
+                         "config":{"target":"proj.heads:build","kwargs":{"rank":8}}},
+                "optimizer":{"kind":"optimizer","name":"adamw","config":{"lr":0.0002}},
+                "scheduler":{"kind":"scheduler","name":"cosine","config":{"total_epochs":3}},
+                "loss":{"kind":"loss","name":"python","config":{"target":"proj.losses:joint"}},
+                "step":{"kind":"step","name":"gradient_accumulation","config":{"accum_steps":4}},
+                "epochs":3,"batch_size":8,"seed":7,"device":"cuda","nproc_per_node":2,
+                "nnodes":2,"text_field":"body","max_seq_len":1024,
+                "checkpoint_every_steps":50,"checkpoint_every_secs":300,
+                "log_every_steps":10,"code_dirs":["/src/proj"],
+                "code_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "collate":"proj.data:collate"}"#,
+            r#"{"batch_size":8,"checkpoint_every_secs":300,"checkpoint_every_steps":50,"code_dirs":["/src/proj"],"code_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","collate":"proj.data:collate","device":"cuda","epochs":3,"log_every_steps":10,"lora_rank":null,"loss":{"config":{"target":"proj.losses:joint"},"kind":"loss","name":"python"},"max_seq_len":1024,"model":{"config":{"kwargs":{"rank":8},"target":"proj.heads:build"},"kind":"model","name":"python"},"nnodes":2,"nproc_per_node":2,"optimizer":{"config":{"lr":0.0002},"kind":"optimizer","name":"adamw"},"parallel_strategy":"ddp","scheduler":{"config":{"total_epochs":3},"kind":"scheduler","name":"cosine"},"seed":7,"step":{"config":{"accum_steps":4},"kind":"step","name":"gradient_accumulation"},"text_field":"body"}"#,
+        ),
+    ];
+
+    #[test]
+    fn existing_arguments_keep_their_canonical_bytes() {
+        for (i, (input, golden)) in EXISTING_ARGS.iter().enumerate() {
+            let args: Args = serde_json::from_str(input).unwrap();
+            let value = serde_json::to_value(&args).unwrap();
+            let canon = blut::framework::CacheHandle::canonical_json_bytes(&value);
+            let canon = String::from_utf8(canon).unwrap();
+            assert_eq!(canon, *golden, "fixture {i}'s canonical arguments moved");
+            let back: Args = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&back).unwrap(),
+                value,
+                "fixture {i} does not round-trip"
+            );
+        }
     }
 
     #[test]

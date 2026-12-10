@@ -102,11 +102,28 @@ def _report_step(step: int, total: int, loss: float, lr, vram_mb: int) -> None:
         status.relay("heartbeat", phase=phase, vram_mb=vram_mb)
 
 
-def _report_epoch(epoch: int, epochs: int, loss: float) -> None:
+def _format_metrics(metrics: dict) -> str:
+    """`name=value` pairs, in name order, for a `[trainer]` line or a phase:
+    counts as integers, measurements to four decimals like the loss."""
+    return " ".join(f"{k}={v}" if isinstance(v, int) else f"{k}={v:.4f}"
+                    for k, v in sorted(metrics.items()))
+
+
+def _report_step_metrics(step: int, total: int, metrics: dict) -> None:
+    """The metrics a step returned beside its loss, as a heartbeat whose label
+    `blut log` shows. The step update has no field for them."""
+    if metrics:
+        status.relay("heartbeat", phase=f"step {step}/{total} {_format_metrics(metrics)}")
+
+
+def _report_epoch(epoch: int, epochs: int, loss: float, extra: "dict | None" = None) -> None:
     """One finished epoch, its mean loss in the label. A non-finite mean goes
     as in ``_report_step``: with no step logging this is where a diverged run
-    is first seen."""
+    is first seen. `extra` (the epoch means of a step's metrics, the count of
+    skipped batches) follows the loss in the label."""
     phase = f"epoch {epoch}/{epochs} loss={loss:.4f}"
+    if extra:
+        phase += " " + _format_metrics(extra)
     if math.isfinite(loss):
         status.relay("heartbeat", phase=phase)
     else:
@@ -443,6 +460,40 @@ def load_config(config_path: str) -> dict:
     return config
 
 
+def _flag(config: dict, key: str, default: bool) -> bool:
+    """A true/false option, `default` when absent or null. Anything else is
+    refused: `"false"` is truthy, and a typo must not flip a run's behaviour."""
+    value = config.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false, got {value!r}")
+    return value
+
+
+def seed_everything(seed: int) -> None:
+    """Seed every RNG a run draws from: Python's, numpy's when it is installed,
+    and torch's on the CPU and every GPU.
+
+    `main` calls this before it builds the ingredients, so a model whose
+    factory draws its initial weights (a fresh head, a projector) starts from
+    the same weights on every run with the same seed. `train_loop` seeds again,
+    so the data order and every draw after the model is placed do not depend
+    on how much randomness building the model consumed."""
+    import random
+    import torch
+    seed = int(seed)
+    random.seed(seed)
+    try:
+        import numpy as np
+        np.random.seed(seed % 2**32)  # numpy takes 32 bits
+    except ImportError:
+        pass
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 # ---------------------------------------------------------------------------
 # Ingredient building
 # ---------------------------------------------------------------------------
@@ -525,17 +576,34 @@ def build_optimization(config: dict, model) -> tuple:
 # Dataset loading
 # ---------------------------------------------------------------------------
 
-def load_dataset(config: dict) -> list:
+def load_dataset(config: dict):
     """Read the dataset rows from `config["dataset_path"]`.
 
     Accepts JSONL (one object per line) or a JSON array. Every failure raises.
     This used to print a warning and return `[]` when the file could not be
     read, and the training loop then ran zero batches and reported success —
     a missing dataset produced a checkpoint.
+
+    With `dataset_lazy` a JSONL file is not read into memory: the result is a
+    `blut_core.load_dataset.LazyJsonl`, which holds each row's byte offset and
+    reads the row when a batch needs it. A line that is not JSON then fails
+    when it is read rather than here.
     """
     path = Path(config["dataset_path"])
     if not path.is_file():
         raise FileNotFoundError(f"dataset_path is not a file: {path}")
+    if _flag(config, "dataset_lazy", False):
+        # Offsets only: a row is read and parsed when a batch asks for it.
+        from blut_core.load_dataset import LazyJsonl
+        if path.suffix == ".json":
+            raise ValueError(
+                f"{path}: dataset_lazy reads JSONL (one row per line), not a JSON array")
+        rows = LazyJsonl(path)
+        if len(rows) == 0:
+            raise ValueError(f"{path} holds no rows; refusing to train on nothing")
+        if _is_rank0():
+            print(f"[trainer] indexed {len(rows)} rows from {path} (read lazily)")
+        return rows
     if path.suffix == ".json":
         with open(path) as f:
             rows = json.load(f)
@@ -764,6 +832,142 @@ def _broadcast_payload(payload, rank_device: str):
 
 
 # ---------------------------------------------------------------------------
+# Batches and step results
+# ---------------------------------------------------------------------------
+
+def _to_device(batch, device):
+    """`batch` with every tensor in it on `device`, however deeply it is
+    nested in dicts, lists, tuples (named tuples keep their type) and
+    dataclasses. Any other object with a `to` method (a tokenizer's
+    `BatchEncoding`) is moved with it; an `nn.Module` is not. A container
+    holding nothing to move is returned as the same object, so a batch of raw
+    rows costs a walk and no copy."""
+    import dataclasses
+    import torch
+    if torch.is_tensor(batch):
+        return batch.to(device)
+    if isinstance(batch, dict):
+        moved = {k: _to_device(v, device) for k, v in batch.items()}
+        if all(moved[k] is batch[k] for k in batch):
+            return batch
+        return moved
+    if isinstance(batch, (list, tuple)):
+        moved = [_to_device(v, device) for v in batch]
+        if all(m is v for m, v in zip(moved, batch)):
+            return batch
+        if isinstance(batch, list):
+            return moved
+        return type(batch)(*moved) if hasattr(batch, "_fields") else tuple(moved)
+    if dataclasses.is_dataclass(batch) and not isinstance(batch, type):
+        changes = {}
+        for f in dataclasses.fields(batch):
+            value = getattr(batch, f.name)
+            new = _to_device(value, device)
+            if new is not value:
+                if not f.init:
+                    raise TypeError(
+                        f"cannot move {type(batch).__name__}.{f.name} to {device}: "
+                        "the field is not an __init__ argument")
+                changes[f.name] = new
+        return dataclasses.replace(batch, **changes) if changes else batch
+    if isinstance(batch, torch.nn.Module):
+        return batch
+    if callable(getattr(batch, "to", None)) and not isinstance(batch, (str, bytes, type)):
+        return batch.to(device)
+    return batch
+
+
+#: Names the trainer writes into its own step and epoch metric lines; a step
+#: that reported one of them would overwrite the trainer's value.
+RESERVED_METRICS = frozenset(
+    {"kind", "phase", "step", "epoch", "loss", "lr", "n_batches", "rank", "skipped_batches"})
+
+
+def _split_step_result(result):
+    """(loss, metrics) from what a step returned: a loss, or a dict
+    `{"loss": loss, **metrics}` whose other values are scalars (a number or a
+    one-element tensor) to log beside it. Only the loss is the step's loss."""
+    if not isinstance(result, dict):
+        return result, {}
+    if "loss" not in result:
+        raise ValueError(
+            "a step that returns a dict must return its loss under 'loss'; "
+            f"got keys {sorted(result)}")
+    metrics = {}
+    for name, value in result.items():
+        if name == "loss":
+            continue
+        if not isinstance(name, str) or name in RESERVED_METRICS:
+            raise ValueError(
+                f"step metric {name!r} is not allowed: names must be strings other "
+                f"than {sorted(RESERVED_METRICS)}, which the trainer writes itself")
+        if hasattr(value, "numel"):
+            if value.numel() != 1:
+                raise ValueError(
+                    f"step metric {name!r} has {value.numel()} elements; a metric is "
+                    "one number")
+            value = value.detach().reshape(())
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"step metric {name!r} is a {type(value).__name__}; a metric is a "
+                "number or a one-element tensor")
+        metrics[name] = value
+    return result["loss"], metrics
+
+
+def _metric_floats(metrics: dict) -> dict:
+    """The metrics as Python floats (a host sync for a tensor)."""
+    return {k: float(v.item() if hasattr(v, "item") else v) for k, v in metrics.items()}
+
+
+def _mean_across_ranks(values: dict) -> dict:
+    """Under DDP, each name's mean over the ranks that reported it. A
+    collective: every rank calls it, with or without values of its own."""
+    import torch.distributed as dist
+    gathered = [None] * _ddp_world_size()
+    dist.all_gather_object(gathered, values)
+    names = sorted({k for g in gathered for k in g})
+    return {k: sum(g[k] for g in gathered if k in g) / sum(1 for g in gathered if k in g)
+            for k in names}
+
+
+class _MetricSums:
+    """The running sums of a step's metrics over one epoch. A tensor value is
+    summed on its device, so tracking a metric costs no host sync per step
+    (as for the loss); a Python number is summed as one."""
+
+    def __init__(self, state=None):
+        # name -> [python sum, device sum or None, count]
+        self.sums = {}
+        for name, (py, dev, n) in (state or {}).items():
+            self.sums[name] = [float(py), dev, int(n)]
+
+    def add(self, metrics: dict) -> None:
+        for name, value in metrics.items():
+            entry = self.sums.setdefault(name, [0.0, None, 0])
+            if hasattr(value, "detach"):
+                entry[1] = value if entry[1] is None else entry[1] + value
+            else:
+                entry[0] += float(value)
+            entry[2] += 1
+
+    def to(self, device) -> "_MetricSums":
+        for entry in self.sums.values():
+            if entry[1] is not None:
+                entry[1] = entry[1].to(device)
+        return self
+
+    def state(self) -> dict:
+        """A checkpointable copy: device sums cloned to the CPU."""
+        return {name: [py, dev.detach().to("cpu").clone() if dev is not None else None, n]
+                for name, (py, dev, n) in self.sums.items()}
+
+    def means(self) -> dict:
+        return {name: (py + (float(dev.item()) if dev is not None else 0.0)) / n
+                for name, (py, dev, n) in self.sums.items() if n}
+
+
+# ---------------------------------------------------------------------------
 # Training loop
 # ---------------------------------------------------------------------------
 
@@ -781,11 +985,12 @@ def train_loop(config: dict, ingredients: dict, dataset):
     device = config.get("device", "cuda")
     output_dir = Path(config["output_dir"])
     seed = config.get("seed", 42)
+    shuffle = _flag(config, "shuffle", True)
+    skip_none = _flag(config, "skip_none_batches", False)
 
-    # Set seed
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    # Seeded again here (main seeded before the build): the data order and
+    # every draw from now on are the seed's whatever the build consumed.
+    seed_everything(seed)
 
     # Distributed initialization (DDP replicate, or FSDP2 shard)
     ddp = _is_ddp()
@@ -839,7 +1044,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
         if "pin_memory" not in config:
             dl_kwargs["pin_memory"] = True
         from torch.utils.data import DistributedSampler
-        sampler = _ResumableSampler(DistributedSampler(dataset, seed=seed, shuffle=True))
+        sampler = _ResumableSampler(DistributedSampler(dataset, seed=seed, shuffle=shuffle))
         dataloader = torch.utils.data.DataLoader(
             dataset, batch_size=batch_size, sampler=sampler, collate_fn=collate, **dl_kwargs)
     else:
@@ -847,8 +1052,11 @@ def train_loop(config: dict, ingredients: dict, dataset):
         generator.manual_seed(seed)
         # What `shuffle=True, generator=generator` builds, made explicit so a
         # resumed epoch can skip the batches it already trained on.
+        # `shuffle: false` keeps the dataset's order, for a run compared step
+        # by step with another loop.
         sampler = _ResumableSampler(
-            torch.utils.data.RandomSampler(dataset, generator=generator))
+            torch.utils.data.RandomSampler(dataset, generator=generator) if shuffle
+            else torch.utils.data.SequentialSampler(dataset))
         dataloader = torch.utils.data.DataLoader(
             dataset, batch_size=batch_size, sampler=sampler, generator=generator,
             collate_fn=collate, **dl_kwargs)
@@ -868,10 +1076,14 @@ def train_loop(config: dict, ingredients: dict, dataset):
     log_every = int(config.get("log_every_steps") or 0)
     fingerprint = None
     start_epoch, skip_batches, global_step = 1, 0, 0
-    # (python-float loss sum, on-device loss sum, batches) of the interrupted
-    # epoch. The device sum is kept as the tensor it was so the epoch loss
-    # adds up in the same order and precision as an uninterrupted run.
+    # (python-float loss sum, on-device loss sum, batches trained) of the
+    # interrupted epoch. The device sum is kept as the tensor it was so the
+    # epoch loss adds up in the same order and precision as an uninterrupted
+    # run. `skip_batches` is the position in the epoch: the batches trained
+    # plus those skipped as None, which `resume_skipped` counts.
     resume_partial = None
+    resume_skipped = 0
+    resume_metrics = None
     epoch_gen_state = None
     resume_rng = None
     if slot is not None:
@@ -897,7 +1109,11 @@ def train_loop(config: dict, ingredients: dict, dataset):
             skip_batches = int(payload["batch_in_epoch"])
             sums = payload.get("epoch_loss_sums") or []
             py_sum, dev_sum = sums[_ddp_rank()] if _ddp_rank() < len(sums) else (0.0, None)
-            resume_partial = (float(py_sum), dev_sum, skip_batches)
+            resume_skipped = int(payload.get("epoch_skipped_batches") or 0)
+            resume_partial = (float(py_sum), dev_sum, skip_batches - resume_skipped)
+            metric_sums = payload.get("epoch_metric_sums") or []
+            resume_metrics = (metric_sums[_ddp_rank()]
+                              if _ddp_rank() < len(metric_sums) else None)
             epoch_gen_state = payload.get("epoch_generator")
             resume_rng = payload["rng"]
             if _is_rank0():
@@ -931,14 +1147,18 @@ def train_loop(config: dict, ingredients: dict, dataset):
             due = bool(flag.item())
         return due
 
-    def _save_checkpoint(epoch_no: int, batch_no: int, partial_sum, gen_state):
+    def _save_checkpoint(epoch_no: int, batch_no: int, partial_sum, gen_state,
+                         skipped: int = 0, metric_state=None):
         nonlocal last_saved_step, last_save_time
         if ddp:
             import torch.distributed as dist
-            sums = [None] * world
-            dist.all_gather_object(sums, partial_sum)
+            gathered = [None] * world
+            dist.all_gather_object(gathered, (partial_sum, metric_state))
+            sums = [g[0] for g in gathered]
+            metric_sums = [g[1] for g in gathered]
         else:
             sums = [partial_sum]
+            metric_sums = [metric_state]
         if _is_rank0():
             base = _ddp_unwrap(model)
             payload = {
@@ -954,6 +1174,10 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 "epoch": epoch_no,
                 "batch_in_epoch": batch_no,
                 "epoch_loss_sums": sums,
+                # Of `batch_in_epoch`, the batches skipped as None (the same
+                # on every rank, which skip together).
+                "epoch_skipped_batches": skipped,
+                "epoch_metric_sums": metric_sums,
                 "epoch_generator": gen_state,
                 "rng": _rng_state(),
             }
@@ -975,6 +1199,10 @@ def train_loop(config: dict, ingredients: dict, dataset):
             model.train()
             epoch_loss = 0.0
             n_batches = 0
+            # Batches collate returned as None and the loop skipped
+            # (skip_none_batches); with n_batches, the position in the epoch.
+            n_skipped = 0
+            epoch_metrics = _MetricSums()
             resuming = resume_partial is not None and epoch == start_epoch
 
             if hasattr(sampler, "set_epoch"):
@@ -985,6 +1213,8 @@ def train_loop(config: dict, ingredients: dict, dataset):
             if resuming:
                 sampler.skip = skip_batches * batch_size
                 epoch_loss, _, n_batches = resume_partial
+                n_skipped = resume_skipped
+                epoch_metrics = _MetricSums(resume_metrics)
 
             # No exception is caught here. This loop used to catch every batch's
             # exception, print a warning, and continue — so a run in which every
@@ -1000,16 +1230,35 @@ def train_loop(config: dict, ingredients: dict, dataset):
             device_loss_sum = None
             if resuming and resume_partial[1] is not None:
                 device_loss_sum = resume_partial[1].to(target_device)
+            epoch_metrics.to(target_device)
             batches = iter(dataloader)
             if resuming:
                 # After the iterator exists: creating it draws from the global RNG,
                 # which the interrupted run had already done before it saved.
                 _set_rng_state(resume_rng)
             for batch in batches:
-                if isinstance(batch, dict):
-                    batch = {k: v.to(target_device) if hasattr(v, "to") else v
-                             for k, v in batch.items()}
-                loss = step_fn(model, optimizer, loss_fn, batch)
+                if skip_none:
+                    none_here = batch is None
+                    if ddp:
+                        # Every rank skips together, or the next gradient
+                        # all-reduce waits for a rank that skipped.
+                        import torch.distributed as dist
+                        flag = torch.tensor([1 if none_here else 0], device=rank_dev)
+                        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                        none_here = bool(flag.item())
+                    if none_here:
+                        n_skipped += 1
+                        continue
+                elif batch is None:
+                    raise RuntimeError(
+                        f"collate returned None for batch {n_batches + n_skipped + 1} of "
+                        f"epoch {epoch}; set skip_none_batches to skip and count such "
+                        "batches")
+                batch = _to_device(batch, target_device)
+                # A step returns its loss, or {"loss": loss, **metrics}; the
+                # loss alone is the step's loss, the rest is logged beside it.
+                loss, step_metrics = _split_step_result(
+                    step_fn(model, optimizer, loss_fn, batch))
                 if hasattr(loss, "detach"):
                     step_loss = loss.detach()
                     device_loss_sum = (step_loss if device_loss_sum is None
@@ -1017,33 +1266,44 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 else:
                     step_loss = float(loss)
                     epoch_loss += step_loss
+                if step_metrics:
+                    epoch_metrics.add(step_metrics)
                 n_batches += 1
                 global_step += 1
                 if log_every > 0 and global_step % log_every == 0:
                     value = float(step_loss.item() if hasattr(step_loss, "item") else step_loss)
+                    values = _metric_floats(step_metrics)
                     if ddp:
                         import torch.distributed as dist
                         t = torch.tensor([value], device=rank_dev)
                         dist.all_reduce(t, op=dist.ReduceOp.SUM)
                         value = t.item() / world
+                        values = _mean_across_ranks(values)
                     if _is_rank0():
-                        emit({"step": global_step, "loss": value, "epoch": epoch}, kind="step")
-                        print(f"[trainer] step {global_step}/{total_steps} loss={value:.4f}")
+                        emit({"step": global_step, "loss": value, "epoch": epoch, **values},
+                             kind="step")
+                        line = f"[trainer] step {global_step}/{total_steps} loss={value:.4f}"
+                        print(f"{line} {_format_metrics(values)}" if values else line)
                         _report_step(global_step, total_steps, value,
                                      _current_lr(optimizer), _vram_mb(rank_dev))
+                        _report_step_metrics(global_step, total_steps, values)
                 if slot is not None and _checkpoint_due():
                     partial = (epoch_loss, device_loss_sum.detach().to("cpu").clone()
                                if device_loss_sum is not None else None)
-                    _save_checkpoint(epoch, n_batches, partial, this_epoch_gen)
+                    _save_checkpoint(epoch, n_batches + n_skipped, partial, this_epoch_gen,
+                                     n_skipped, epoch_metrics.state())
             if device_loss_sum is not None:
                 epoch_loss += device_loss_sum.item()
 
             if n_batches == 0:
+                skipped = (f" ({n_skipped} batches were None and skipped)"
+                           if n_skipped else "")
                 raise RuntimeError(
                     f"epoch {epoch} ran zero batches; the dataset yielded nothing "
-                    "to train on for this rank")
+                    f"to train on for this rank{skipped}")
 
             avg_loss = epoch_loss / n_batches
+            metric_means = epoch_metrics.means()
 
             # Reduce avg_loss across DDP ranks for consistent reporting
             if ddp:
@@ -1052,6 +1312,7 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 loss_tensor = torch.tensor([avg_loss], device=rank_device)
                 dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
                 avg_loss = loss_tensor.item() / _ddp_world_size()
+                metric_means = _mean_across_ranks(metric_means)
 
             # Emit metrics (rank 0 only)
             if _is_rank0():
@@ -1063,9 +1324,19 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 }
                 if scheduler is not None and hasattr(scheduler, 'get_last_lr'):
                     metrics["lr"] = scheduler.get_last_lr()[0]
+                # The step's metrics as epoch means, and the skipped batches.
+                metrics.update(metric_means)
+                extra = dict(metric_means)
+                if skip_none:
+                    metrics["skipped_batches"] = n_skipped
+                    if n_skipped:
+                        extra["skipped_batches"] = n_skipped
+                        print(f"[trainer] skipped {n_skipped} batches in epoch {epoch} "
+                              "that collate returned as None")
                 emit(metrics, kind="epoch")
-                print(f"[trainer] epoch {epoch}/{epochs}: loss={avg_loss:.4f}")
-                _report_epoch(epoch, epochs, avg_loss)
+                line = f"[trainer] epoch {epoch}/{epochs}: loss={avg_loss:.4f}"
+                print(f"{line} {_format_metrics(extra)}" if extra else line)
+                _report_epoch(epoch, epochs, avg_loss, extra)
                 final_loss = avg_loss
     finally:
         # Stop the heartbeat however the loop ends. After a failure the marker
@@ -1157,6 +1428,8 @@ def main():
 
     try:
         config = load_config(args.config)
+        # Before the build: a model factory's random init is the seed's.
+        seed_everything(config.get("seed", 42))
         ingredients = build_all_ingredients(config)
         dataset = load_dataset(config)
         train_loop(config, ingredients, dataset)

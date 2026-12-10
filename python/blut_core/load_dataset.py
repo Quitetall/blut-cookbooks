@@ -1,12 +1,99 @@
-"""Materialize a HuggingFace dataset split as deterministic JSONL."""
+"""Datasets as JSONL: materialize a HuggingFace split as deterministic JSONL,
+and read a JSONL file lazily (`LazyJsonl`) for the generic trainer."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import operator
 import os
 import tempfile
+from array import array
 from pathlib import Path
+
+
+class LazyJsonl:
+    """A JSONL file as a map-style dataset that reads a row when it is asked
+    for, instead of holding every row in memory.
+
+    Opening the file indexes it once: the byte offset of every non-blank line,
+    without parsing, so memory holds two integers per row. `dataset[i]` seeks
+    to row `i` and parses that line, so samplers that shuffle by index (and the
+    trainer's resumable sampler) work unchanged. The rows, their order and
+    their values are those an eager read of the same file gives.
+
+    Every process reads through its own file handle, so DataLoader workers do
+    not share a file position. The file must not change while it is read: a
+    handle that finds a different size or modification time than the index
+    saw is refused. A line that is not JSON fails when it is read, naming the
+    file and the line.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        offsets, lines = array("q"), array("q")
+        with open(self.path, "rb") as f:
+            stat = os.fstat(f.fileno())
+            pos = 0
+            for lineno, raw in enumerate(f, 1):
+                if raw.strip():
+                    offsets.append(pos)
+                    lines.append(lineno)
+                pos += len(raw)
+        self._offsets = offsets
+        self._lines = lines
+        self._identity = (stat.st_size, stat.st_mtime_ns)
+        self._handle = None
+        self._pid = None
+
+    def __len__(self) -> int:
+        return len(self._offsets)
+
+    def __getitem__(self, index):
+        i = operator.index(index)
+        n = len(self._offsets)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(f"row {index} of {n} in {self.path}")
+        f = self._file()
+        f.seek(self._offsets[i])
+        raw = f.readline()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"{self.path}:{self._lines[i]}: not valid JSON: {e}") from e
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def _file(self):
+        pid = os.getpid()
+        if self._handle is None or self._pid != pid:
+            # A forked worker gets a handle of its own: one shared with the
+            # parent would share its file position too.
+            handle = open(self.path, "rb")
+            stat = os.fstat(handle.fileno())
+            if (stat.st_size, stat.st_mtime_ns) != self._identity:
+                handle.close()
+                raise RuntimeError(
+                    f"{self.path} changed after it was indexed; its row offsets no "
+                    "longer hold")
+            self._handle, self._pid = handle, pid
+        return self._handle
+
+    def __getstate__(self):
+        # A pickled copy (a spawned worker) opens its own handle.
+        state = dict(self.__dict__)
+        state["_handle"] = None
+        state["_pid"] = None
+        return state
+
+    def __del__(self):
+        handle = getattr(self, "_handle", None)
+        if handle is not None and self._pid == os.getpid():
+            handle.close()
 
 
 def materialize(
