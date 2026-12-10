@@ -28,7 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from blut_core import build_ingredient, list_ingredients, status
-from blut_core.custom import check_config_targets, resolve
+from blut_core.checkpoint import load_trainable, trainable_payload
+from blut_core.custom import check_config_targets, check_inside, resolve
 from blut_core.lm_data import is_causal_lm, pack_token_blocks, texts_from_rows
 from blut_core.spec import KINDS
 
@@ -570,6 +571,72 @@ def build_optimization(config: dict, model) -> tuple:
         sched_cfg["kind"], sched_cfg["name"], sched_cfg.get("config"),
         optimizer=optimizer)
     return optimizer, scheduler
+
+
+def build_exporter(config: dict) -> tuple:
+    """(exporter, name) for `config["export"]`, or (None, None) when unset.
+
+    `export` is a checkpoint-kind exporter ingredient: `save_adapter`,
+    `merge_lora`, or `python` (a factory in `code_dirs` that returns
+    `export(model, export_dir, summary)`). See
+    `blut_core.ingredients.checkpoint._specs` for the call. A `python` target
+    outside the hashed `code_dirs` is refused before its factory runs, as the
+    other user targets are."""
+    export_cfg = config.get("export")
+    if export_cfg is None:
+        return None, None
+    from blut_core.ingredients.checkpoint._specs import EXPORTERS
+    if (not isinstance(export_cfg, dict) or export_cfg.get("kind") != "checkpoint"
+            or export_cfg.get("name") not in EXPORTERS):
+        raise ValueError(
+            "export must be a checkpoint exporter {kind: checkpoint, name: one of "
+            f"{sorted(EXPORTERS)}, config}}, got {export_cfg!r}")
+    name = export_cfg["name"]
+    cfg = export_cfg.get("config")
+    code_dirs = config.get("code_dirs") or []
+    if name == "python" and code_dirs:
+        target = (cfg or {}).get("target") if isinstance(cfg, dict) else None
+        check_inside(target, resolve(target), code_dirs)
+    if _is_rank0():
+        print(f"[trainer] building export: checkpoint:{name}")
+    return build_ingredient("checkpoint", name, cfg), name
+
+
+def _run_export(export_fn, name: str, model, output_dir: Path, summary: dict) -> Path:
+    """Call the exporter once into a fresh `<output_dir>/export` (a killed
+    attempt's partial export is removed first) and require that it wrote
+    something there."""
+    import shutil
+    export_dir = output_dir / "export"
+    if export_dir.exists():
+        shutil.rmtree(export_dir)
+    export_dir.mkdir(parents=True)
+    print(f"[trainer] exporting with checkpoint:{name} to {export_dir}")
+    export_fn(model, export_dir, summary)
+    if not any(export_dir.iterdir()):
+        raise RuntimeError(f"export {name} wrote nothing to {export_dir}")
+    print(f"[trainer] exported to {export_dir}")
+    status.relay("saved", path=str(export_dir))
+    return export_dir
+
+
+def _describe_trainable(model) -> None:
+    """Refuse trainable_only for a model with nothing to train (raises
+    CheckpointError), and say on rank 0 what its checkpoints will hold."""
+    import torch
+    probe = trainable_payload(model)
+    if not _is_rank0():
+        return
+    kept = probe["model"]
+    frozen = probe["frozen_manifest"]
+    n_kept = sum(v.numel() for v in kept.values() if torch.is_tensor(v))
+    n_frozen = sum(math.prod(shape) for _name, shape, _dtype in frozen)
+    print(f"[trainer] trainable_only: checkpoints hold {len(kept)} tensors ({n_kept} values); "
+          f"{len(frozen)} frozen parameters ({n_frozen} values) are recorded by name, "
+          "shape and dtype")
+    if not frozen:
+        print("[trainer] warning: trainable_only is set but every parameter trains, so "
+              "the checkpoints are full size")
 
 
 # ---------------------------------------------------------------------------
@@ -1195,6 +1262,15 @@ def train_loop(config: dict, ingredients: dict, dataset):
                                 or not ema_cfg.get("name")):
         raise ValueError(f"ema must be an ema ingredient {{kind: ema, name, config}}, "
                          f"got {ema_cfg!r}")
+    # Checkpoints and model.pt hold only the trainable state (see
+    # blut_core.checkpoint); an export writes the trained model after training.
+    trainable_only = _flag(config, "trainable_only", False)
+    if trainable_only and ema_cfg is not None:
+        raise ValueError("trainable_only does not cover an ema's averaged copy of the "
+                         "model, which would be checkpointed whole; drop one of them")
+    # Built before the reseed below, so a factory that draws randomness does
+    # not move the data order.
+    export_fn, export_name = build_exporter(config)
 
     # Seeded again here (main seeded before the build): the data order and
     # every draw from now on are the seed's whatever the build consumed.
@@ -1203,6 +1279,13 @@ def train_loop(config: dict, ingredients: dict, dataset):
     # Distributed initialization (DDP replicate, or FSDP2 shard)
     ddp = _is_ddp()
     strategy = _parallel_strategy(config) if ddp else "ddp"
+    if strategy == "fsdp" and trainable_only:
+        raise ValueError("trainable_only is not supported with parallel_strategy=fsdp: "
+                         "an FSDP run writes no mid-stage checkpoint, and its model.pt "
+                         "is gathered whole")
+    if strategy == "fsdp" and export_fn is not None:
+        raise ValueError("export is not supported with parallel_strategy=fsdp: the "
+                         "exporter would see sharded parameters")
     if ddp:
         rank_device = _ddp_init(device)
         if strategy == "fsdp" and not rank_device.startswith("cuda"):
@@ -1224,6 +1307,9 @@ def train_loop(config: dict, ingredients: dict, dataset):
         else:
             model = model.to("cpu")
         output_dir.mkdir(parents=True, exist_ok=True)
+
+    if trainable_only:
+        _describe_trainable(_ddp_unwrap(model))
 
     # Optimizer and scheduler come after placement and wrapping, from the
     # parameters the model will actually train with (see build_optimization).
@@ -1350,7 +1436,14 @@ def train_loop(config: dict, ingredients: dict, dataset):
         elif _is_rank0():
             slot.discard_all()
         if payload is not None:
-            _ddp_unwrap(model).load_state_dict(payload["model"])
+            if trainable_only:
+                # Refuses a frozen base or trainable set other than the
+                # checkpoint's, on every rank, before anything is loaded.
+                load_trainable(_ddp_unwrap(model), payload,
+                               where=loaded_from.name if loaded_from is not None
+                               else "the checkpoint")
+            else:
+                _ddp_unwrap(model).load_state_dict(payload["model"])
             optimizer.load_state_dict(payload["opt"])
             if scheduler is not None and payload.get("sched") is not None \
                     and hasattr(scheduler, "load_state_dict"):
@@ -1424,8 +1517,12 @@ def train_loop(config: dict, ingredients: dict, dataset):
             metric_sums = [metric_state]
         if _is_rank0():
             base = _ddp_unwrap(model)
+            # The weights: the whole state dict, or under trainable_only the
+            # trainable state and the frozen base's record. The optimizer
+            # holds state for trainable parameters only either way.
+            weights = trainable_payload(base) if trainable_only else {"model": base.state_dict()}
             payload = {
-                "model": base.state_dict(),
+                **weights,
                 "opt": optimizer.state_dict(),
                 "sched": (scheduler.state_dict()
                           if scheduler is not None and hasattr(scheduler, "state_dict")
@@ -1704,6 +1801,10 @@ def train_loop(config: dict, ingredients: dict, dataset):
 
     if _is_rank0():
         ckpt_path = output_dir / "model.pt"
+        # Under trainable_only, the trainable state and the frozen base's
+        # record, which blut_core.checkpoint.load_trainable loads back into a
+        # model the factory built.
+        weights = trainable_payload(base_model) if trainable_only else {"model": model_state}
         # Opt-in async checkpoint. NOTE: this trainer saves ONCE at the end, so
         # here the async path is functionally a synchronous save (snapshot →
         # write → join, with nothing left to overlap). AsyncCheckpointSaver is
@@ -1715,10 +1816,11 @@ def train_loop(config: dict, ingredients: dict, dataset):
             # Context manager: close() (join + pool shutdown) always runs, even
             # if save() raises — no ThreadPoolExecutor leak.
             with AsyncCheckpointSaver(save_fn) as saver:
-                saver.save({"model": model_state}, str(ckpt_path))
+                saver.save(weights, str(ckpt_path))
         else:
-            save_fn({"model": model_state}, str(ckpt_path))
-        print(f"[trainer] checkpoint saved to {ckpt_path}")
+            save_fn(weights, str(ckpt_path))
+        what = " (trainable state only)" if trainable_only else ""
+        print(f"[trainer] checkpoint saved to {ckpt_path}{what}")
         status.relay("saved", path=str(ckpt_path))
         if ema is not None:
             # The averaged weights beside the trained ones, as model.pt holds
@@ -1749,6 +1851,19 @@ def train_loop(config: dict, ingredients: dict, dataset):
                 print(f"[trainer] HF checkpoint saved to {hf_dir}")
         except Exception as e:
             print(f"[trainer] warning: could not save HF checkpoint: {e}")
+
+        # Last: merge_lora changes the model in place. A failed export fails
+        # the run; the next attempt resumes from the final checkpoint and
+        # exports again.
+        if export_fn is not None:
+            _run_export(export_fn, export_name, base_model, output_dir, {
+                "step": global_step,
+                "optimizer_steps": hooks.steps,
+                "micro_step": micro_step,
+                "epochs": epochs,
+                "final_loss": final_loss,
+                "trainable_only": trainable_only,
+            })
 
     # DDP cleanup
     if ddp:

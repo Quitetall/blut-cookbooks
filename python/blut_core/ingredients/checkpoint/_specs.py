@@ -3,6 +3,9 @@
 Provides atomic save, durable resume, and best-K checkpoint management.
 These are extracted from LamQuant's checkpoint ingredients — they have zero
 domain knowledge and work for any ML training task.
+
+Also the exporters `train_model`'s `export` names (`save_adapter`,
+`merge_lora`, `python`): see the section at the end.
 """
 from __future__ import annotations
 
@@ -159,4 +162,90 @@ def _best_k_spec():
         name="best_k", kind="checkpoint", config_cls=BestKConfig,
         cache_relevant=False,
         build=_build_best_k,
+    )
+
+
+# ---- exporters ------------------------------------------------------------
+#
+# What `train_model`'s `export` names: after training, rank 0 calls the built
+# exporter once as `export(model, export_dir, summary)`. `model` is the trained
+# model, unwrapped from DDP; `export_dir` is `<output_dir>/export`, created
+# empty; `summary` is a plain dict (`step`, `optimizer_steps`, `micro_step`,
+# `epochs`, `final_loss`, `trainable_only`). The exporter writes files into
+# `export_dir` and nothing else; the stage hashes the whole output directory.
+# An exception fails the run. Only these checkpoint-kind names are exporters.
+EXPORTERS = frozenset({"save_adapter", "merge_lora", "python"})
+
+
+def _require(model, attr: str, exporter: str, what: str):
+    if not callable(getattr(model, attr, None)):
+        raise TypeError(
+            f"export {exporter} needs {what}; {type(model).__name__} has no {attr}()")
+
+
+@dataclass(frozen=True)
+class SaveAdapterConfig:
+    safe_serialization: bool = True
+
+
+def _build_save_adapter(cfg: SaveAdapterConfig):
+    """Return an exporter that writes a peft model's adapter
+    (`adapter_config.json` and the adapter weights) with `save_pretrained`."""
+    def export(model, export_dir, summary):
+        if getattr(model, "peft_config", None) is None:
+            raise TypeError(
+                f"export save_adapter needs a peft model; {type(model).__name__} has "
+                "no adapter (peft_config)")
+        _require(model, "save_pretrained", "save_adapter", "a peft model")
+        model.save_pretrained(str(export_dir), safe_serialization=cfg.safe_serialization)
+    return export
+
+
+@register_ingredient
+def _save_adapter_spec():
+    return IngredientSpec(
+        name="save_adapter", kind="checkpoint", config_cls=SaveAdapterConfig,
+        build=_build_save_adapter,
+    )
+
+
+@dataclass(frozen=True)
+class MergeLoraConfig:
+    # peft checks the merged weights for NaN and refuses to write them.
+    safe_merge: bool = True
+    safe_serialization: bool = True
+
+
+def _build_merge_lora(cfg: MergeLoraConfig):
+    """Return an exporter that merges a peft LoRA into its base
+    (`merge_and_unload`) and writes the merged model with `save_pretrained`:
+    a standalone model that loads without peft. The merge changes the trained
+    model in place, which is why the trainer exports last."""
+    def export(model, export_dir, summary):
+        _require(model, "merge_and_unload", "merge_lora", "a peft LoRA model")
+        merged = model.merge_and_unload(safe_merge=cfg.safe_merge)
+        _require(merged, "save_pretrained", "merge_lora", "a merged model that saves itself")
+        merged.save_pretrained(str(export_dir), safe_serialization=cfg.safe_serialization)
+    return export
+
+
+@register_ingredient
+def _merge_lora_spec():
+    return IngredientSpec(
+        name="merge_lora", kind="checkpoint", config_cls=MergeLoraConfig,
+        build=_build_merge_lora,
+    )
+
+
+def _build_python_export(cfg):
+    from blut_core.custom import build_from_target
+    return build_from_target(cfg.target, cfg.kwargs, "export")
+
+
+@register_ingredient
+def _python_export_spec():
+    from blut_core.custom import PythonTargetConfig
+    return IngredientSpec(
+        name="python", kind="checkpoint", config_cls=PythonTargetConfig,
+        build=_build_python_export,
     )
