@@ -56,6 +56,21 @@ first one: `constant` defaults to `warmup_epochs: 5`, so the run above, at one
 epoch, trains at a fifth of the optimizer's `lr`. Set `"warmup_epochs": 0` for
 none.
 
+`per_step` schedules by optimizer step instead: `linear`, `cosine`, `constant`
+or `constant_with_warmup`, with the same curves as `transformers.get_scheduler`.
+
+```json
+{"kind": "scheduler", "name": "per_step",
+ "config": {"schedule": "cosine", "warmup_ratio": 0.03}}
+```
+
+It advances when the optimizer steps, so a step that accumulates gradients
+moves it once per update, and a resumed run continues from the step it stopped
+at. Its length defaults to the run's optimizer steps: one per batch, or one per
+`accumulation_steps` batches with the `gradient_accumulation` step. A custom
+step that accumulates should set `total_steps`; a run that ends with the
+schedule at a different step prints a warning.
+
 ## Guarding a dataset
 
 The engine's `check_jsonl` (row-count bounds) and `assert` (a scalar
