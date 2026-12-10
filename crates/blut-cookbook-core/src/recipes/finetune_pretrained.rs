@@ -242,6 +242,10 @@ fn train_args(args: &Args) -> TrainArgs {
         max_steps: None,
         grad_accum: None,
         ema: None,
+        // Nor the output and resource options.
+        trainable_only: None,
+        export: None,
+        min_vram_mib: None,
     }
 }
 

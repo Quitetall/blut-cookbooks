@@ -20,7 +20,8 @@ What this module does for the trainer:
 - keeps the newest ``keep`` checkpoints, so a corrupt newest one still leaves
   an older one to resume from;
 - on resume, loads the newest checkpoint that has a matching sidecar, carries
-  the same config fingerprint and world size, and has every envelope key;
+  the same config fingerprint and world size, and has every envelope key (and,
+  for a trainable-only checkpoint, its frozen-base fingerprint and manifest);
   anything else is skipped with a message saying why;
 - writes the marker (``status``, ``run_id``, ``pid``, ``host``,
   ``heartbeat_unix``, ``step``, ``epoch``, ``attempt_id``,
@@ -62,6 +63,15 @@ ENV_ATTEMPT_ID = "BLUT_ATTEMPT_ID"
 
 # CONTRACT.md §4 canonical envelope keys a resumable checkpoint must carry.
 ENVELOPE_KEYS = ("model", "opt", "config", "step", "rng")
+
+
+def _required(payload: Mapping[str, Any], required: Tuple[str, ...]) -> Tuple[str, ...]:
+    """The keys ``payload`` must carry: ``required``, and for a trainable-only
+    payload (``checkpoint.trainable_payload``) the frozen-base record its
+    resume is checked against."""
+    if payload.get("trainable_only"):
+        return required + tuple(k for k in checkpoint.TRAINABLE_ONLY_KEYS if k not in required)
+    return required
 
 # Well under the engine's 60 s heartbeat interval (CONTRACT.md §3).
 HEARTBEAT_SECS = 30
@@ -196,7 +206,7 @@ class Slot:
             if not isinstance(payload, dict):
                 print(f"[trainer] skipping checkpoint {path.name}: not a dict", file=sys.stderr)
                 continue
-            missing = [k for k in required if k not in payload]
+            missing = [k for k in _required(payload, required) if k not in payload]
             if missing:
                 print(f"[trainer] skipping checkpoint {path.name}: missing {missing}",
                       file=sys.stderr)
@@ -222,7 +232,7 @@ class Slot:
         record it in the marker, then drop checkpoints beyond ``keep``."""
         self.dir.mkdir(parents=True, exist_ok=True)
         path = self.path_for(step)
-        checkpoint.save(payload, path, contract=ENVELOPE_KEYS)
+        checkpoint.save(payload, path, contract=_required(payload, ENVELOPE_KEYS))
         _fsync_dir(self.dir)
         self.update(step=int(step), epoch=int(epoch))
         for _, old in self.checkpoints()[self.keep:]:

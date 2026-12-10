@@ -141,6 +141,58 @@ pub struct Args {
     /// `ema.pt` beside `model.pt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ema: Option<IngredientCfg>,
+    /// Write only the trainable state into the mid-stage checkpoints and
+    /// `model.pt`: every parameter with `requires_grad` (with its optimizer
+    /// state, in a checkpoint) and every buffer. The frozen parameters are
+    /// recorded by name, shape and dtype, and a resume refuses a model whose
+    /// frozen base differs from that record or whose trainable set differs
+    /// from the checkpoint's. For an adapter or head on a large frozen base:
+    /// the model ingredient rebuilds the base, and the checkpoints are the
+    /// adapter's size. Not with `ema` or distributed FSDP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trainable_only: Option<bool>,
+    /// After training, export the trained model into `checkpoint/export/`
+    /// with a checkpoint exporter: `save_adapter` (a peft model's adapter),
+    /// `merge_lora` (the LoRA merged into its base, saved as a standalone
+    /// model), or `python` (a factory in `code_dirs` returning
+    /// `export(model, export_dir, summary)`). Rank 0 runs it once, after
+    /// `model.pt` and `hf/` are written; a failed export fails the stage. Not
+    /// with distributed FSDP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<IngredientCfg>,
+    /// Minimum free VRAM, in MiB, that each GPU granted to the stage must
+    /// have. It goes into the stage's GPU request (`Stage::gpu_request` and
+    /// the resource envelope), where the engine's admission reads it; the
+    /// trainer never sees it. Unset: any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_mib: Option<u64>,
+}
+
+/// The output options (`trainable_only`, `export`), as `train_config.json`
+/// entries. Only the ones that are set are written, so a run that sets
+/// neither keeps its config and its checkpoint fingerprint.
+fn output_options(args: &Args) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(on) = args.trainable_only {
+        out.push(("trainable_only", on.into()));
+    }
+    if let Some(export) = &args.export {
+        out.push((
+            "export",
+            serde_json::to_value(export).expect("an IngredientCfg serializes"),
+        ));
+    }
+    out
+}
+
+/// This stage's GPU ask: `count` whole devices, each with at least
+/// `min_vram_mib` free when the arguments set it.
+fn gpu_request_for(count: u32, args: &Args) -> blut::broker::gpu::GpuRequest {
+    blut::broker::gpu::GpuRequest {
+        count,
+        min_vram_mib: args.min_vram_mib.unwrap_or(0),
+        ..Default::default()
+    }
 }
 
 /// The optimizer-step options (`max_steps`, `grad_accum`, `ema`), as
@@ -190,7 +242,57 @@ fn check_args(args: &Args) -> Result<(), StageError> {
                 .into(),
         ));
     }
-    check_step_options(args)
+    check_step_options(args)?;
+    check_output_options(args)
+}
+
+/// Refuse output and resource options that cannot run or would do nothing:
+/// `trainable_only` beside an `ema` or under distributed FSDP, an `export`
+/// that is not a checkpoint exporter or runs under distributed FSDP, and a
+/// `min_vram_mib` of zero or on a CPU run.
+fn check_output_options(args: &Args) -> Result<(), StageError> {
+    let fsdp = !wants_checkpoint_slot(args);
+    if args.trainable_only == Some(true) {
+        if args.ema.is_some() {
+            return Err(StageError::BadInput(
+                "trainable_only does not cover an ema's averaged copy of the model, \
+                 which would be checkpointed whole; drop one of them"
+                    .into(),
+            ));
+        }
+        if fsdp {
+            return Err(StageError::BadInput(
+                "trainable_only is not supported with distributed FSDP, which writes \
+                 no mid-stage checkpoint and gathers model.pt whole"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(export) = &args.export {
+        if export.kind != "checkpoint" {
+            return Err(StageError::BadInput(format!(
+                "export must be a checkpoint exporter (kind \"checkpoint\": \
+                 save_adapter, merge_lora or python), got kind {:?}",
+                export.kind
+            )));
+        }
+        if fsdp {
+            return Err(StageError::BadInput(
+                "export is not supported with distributed FSDP: the exporter would \
+                 see sharded parameters"
+                    .into(),
+            ));
+        }
+    }
+    match args.min_vram_mib {
+        Some(0) => Err(StageError::BadInput(
+            "min_vram_mib must be at least 1; leave it unset for any device".into(),
+        )),
+        Some(_) if args.device == "cpu" => Err(StageError::BadInput(
+            "min_vram_mib is set but the stage trains on the cpu".into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Refuse optimizer-step options that cannot run: a zero `max_steps` or
@@ -223,11 +325,12 @@ fn check_step_options(args: &Args) -> Result<(), StageError> {
 }
 
 /// Whether these arguments run user code: a `python` model, loss or step
-/// ingredient, or a `collate` target.
+/// ingredient, a `python` export, or a `collate` target.
 fn uses_user_code(args: &Args) -> bool {
     [&args.model, &args.loss, &args.step]
         .iter()
         .any(|ing| ing.name == "python")
+        || args.export.as_ref().is_some_and(|ing| ing.name == "python")
         || args.collate.is_some()
 }
 
@@ -376,6 +479,12 @@ impl Stage for TrainModel {
     /// DDP: hold N GPU permits when nproc_per_node > 1.
     fn gpu_permits(&self, args: &Args) -> u32 {
         args.nproc_per_node.max(1)
+    }
+
+    /// The permits as whole devices, each with `min_vram_mib` free when set.
+    /// The resource envelope is composed from this.
+    fn gpu_request(&self, args: &Args) -> blut::broker::gpu::GpuRequest {
+        gpu_request_for(self.gpu_permits(args), args)
     }
 
     /// A mid-stage checkpoint slot, so an interrupted run resumes from its
@@ -548,6 +657,9 @@ fn trainer_config(
     for (key, value) in step_options(args) {
         config[key] = value;
     }
+    for (key, value) in output_options(args) {
+        config[key] = value;
+    }
     config
 }
 
@@ -649,6 +761,10 @@ impl Stage for TrainModelOnSplit {
         TrainModel.gpu_permits(args)
     }
 
+    fn gpu_request(&self, args: &Args) -> blut::broker::gpu::GpuRequest {
+        TrainModel.gpu_request(args)
+    }
+
     fn checkpoint_slot(&self, args: &Args) -> bool {
         wants_checkpoint_slot(args)
     }
@@ -742,9 +858,168 @@ mod tests {
             "max_steps",
             "grad_accum",
             "ema",
+            "trainable_only",
+            "export",
+            "min_vram_mib",
         ] {
             assert!(v.get(key).is_none(), "{key} serialized while unset");
         }
+    }
+
+    /// `min_vram_mib` reaches the stage's GPU request and, through it, the
+    /// resource envelope the engine admits on, for both training stages and
+    /// for every permit of a DDP run. Unset, the request is the default one.
+    #[test]
+    fn min_vram_mib_reaches_the_gpu_request_and_the_envelope() {
+        let unset = minimal_args();
+        for (request, envelope) in [
+            (
+                TrainModel.gpu_request(&unset),
+                TrainModel.resource_envelope(&unset),
+            ),
+            (
+                TrainModelOnSplit.gpu_request(&unset),
+                TrainModelOnSplit.resource_envelope(&unset),
+            ),
+        ] {
+            assert_eq!(request, blut::broker::gpu::GpuRequest::default());
+            assert_eq!(envelope.gpu, request);
+        }
+
+        let mut args = minimal_args();
+        args.min_vram_mib = Some(12_288);
+        args.nproc_per_node = 2;
+        for (request, envelope) in [
+            (
+                TrainModel.gpu_request(&args),
+                TrainModel.resource_envelope(&args),
+            ),
+            (
+                TrainModelOnSplit.gpu_request(&args),
+                TrainModelOnSplit.resource_envelope(&args),
+            ),
+        ] {
+            assert_eq!(request.min_vram_mib, 12_288);
+            assert_eq!(request.count, 2);
+            assert!(request.exclusive);
+            assert_eq!(envelope.gpu, request);
+            assert_eq!(envelope.gpu.min_vram_mib, 12_288);
+        }
+
+        // The erased stage the engine calls reads it from the plan's JSON.
+        let json = serde_json::to_value(&args).unwrap();
+        assert_eq!(json["min_vram_mib"], 12_288);
+        let erased: &dyn blut::framework::stage::StageDyn = &TrainModel;
+        assert_eq!(erased.gpu_request(&json).min_vram_mib, 12_288);
+        assert_eq!(erased.resource_envelope(&json).gpu.min_vram_mib, 12_288);
+    }
+
+    /// The output options round-trip when set and reach `train_config.json`
+    /// only then; `min_vram_mib` never does, since it is the engine's.
+    #[test]
+    fn output_options_reach_the_trainer_only_when_set() {
+        let dataset = std::path::Path::new("/data/train.jsonl");
+        let out = std::path::Path::new("/stage/checkpoint");
+        let unset = trainer_config(dataset, out, &minimal_args());
+        for key in ["trainable_only", "export", "min_vram_mib"] {
+            assert!(unset.get(key).is_none(), "{key} written while unset");
+        }
+
+        let mut args = minimal_args();
+        args.trainable_only = Some(true);
+        args.export = Some(IngredientCfg {
+            kind: "checkpoint".into(),
+            name: "save_adapter".into(),
+            config: serde_json::json!({}),
+        });
+        args.min_vram_mib = Some(10_240);
+        let json = serde_json::to_value(&args).unwrap();
+        assert_eq!(json["trainable_only"], true);
+        assert_eq!(json["export"]["name"], "save_adapter");
+        let back: Args = serde_json::from_value(json).unwrap();
+        assert_eq!(back.trainable_only, Some(true));
+        assert_eq!(back.min_vram_mib, Some(10_240));
+        assert_eq!(
+            back.export.as_ref().map(|e| e.name.as_str()),
+            Some("save_adapter")
+        );
+
+        let config = trainer_config(dataset, out, &args);
+        assert_eq!(config["trainable_only"], true);
+        assert_eq!(
+            config["export"],
+            serde_json::json!({"kind": "checkpoint", "name": "save_adapter", "config": {}})
+        );
+        assert!(config.get("min_vram_mib").is_none());
+    }
+
+    /// Output and resource options that cannot run, or would do nothing, are
+    /// refused before the stage waits for a GPU.
+    #[tokio::test]
+    async fn unrunnable_output_options_are_refused() {
+        let refused = |args: Args, needle: &'static str| async move {
+            for r in [
+                TrainModel.preflight(&args).await,
+                TrainModelOnSplit.preflight(&args).await,
+            ] {
+                assert!(
+                    matches!(&r, Err(StageError::BadInput(m)) if m.contains(needle)),
+                    "expected {needle:?}, got {r:?}"
+                );
+            }
+        };
+        let exporter = |name: &str| IngredientCfg {
+            kind: "checkpoint".into(),
+            name: name.into(),
+            config: serde_json::json!({}),
+        };
+        let fsdp = |mut a: Args| {
+            a.nproc_per_node = 2;
+            a.parallel_strategy = ParallelStrategy::Fsdp;
+            a
+        };
+
+        let mut a = minimal_args();
+        a.trainable_only = Some(true);
+        a.ema = Some(IngredientCfg {
+            kind: "ema".into(),
+            name: "exponential".into(),
+            config: serde_json::json!({}),
+        });
+        refused(a, "does not cover an ema").await;
+        let mut a = fsdp(minimal_args());
+        a.trainable_only = Some(true);
+        refused(a, "trainable_only is not supported with distributed FSDP").await;
+        let mut a = minimal_args();
+        a.export = Some(IngredientCfg {
+            kind: "model".into(),
+            name: "save_adapter".into(),
+            config: serde_json::json!({}),
+        });
+        refused(a, "export must be a checkpoint exporter").await;
+        let mut a = fsdp(minimal_args());
+        a.export = Some(exporter("merge_lora"));
+        refused(a, "export is not supported with distributed FSDP").await;
+        let mut a = minimal_args();
+        a.min_vram_mib = Some(0);
+        refused(a, "min_vram_mib must be at least 1").await;
+        let mut a = minimal_args();
+        a.min_vram_mib = Some(4096);
+        a.device = "cpu".into();
+        refused(a, "trains on the cpu").await;
+        // A python export is user code: it needs code_dirs.
+        let mut a = minimal_args();
+        a.export = Some(exporter("python"));
+        refused(a, "needs code_dirs").await;
+
+        let mut ok = minimal_args();
+        ok.trainable_only = Some(true);
+        ok.export = Some(exporter("merge_lora"));
+        ok.min_vram_mib = Some(4096);
+        TrainModel.preflight(&ok).await.unwrap();
+        TrainModelOnSplit.preflight(&ok).await.unwrap();
+        // FSDP itself stays allowed without them.
+        TrainModel.preflight(&fsdp(minimal_args())).await.unwrap();
     }
 
     /// The optimizer-step options round-trip when set and reach
