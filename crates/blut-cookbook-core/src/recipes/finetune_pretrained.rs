@@ -238,6 +238,10 @@ fn train_args(args: &Args) -> TrainArgs {
         shuffle: None,
         skip_none_batches: None,
         dataset_lazy: None,
+        // Nor are the optimizer-step options.
+        max_steps: None,
+        grad_accum: None,
+        ema: None,
     }
 }
 

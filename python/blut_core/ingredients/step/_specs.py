@@ -1,16 +1,67 @@
 """Generic training step ingredient specs.
 
-Provides common training step patterns: standard, mixed precision, and
-gradient accumulation. Domain cookbooks override with domain-specific steps
-(e.g. LamQuant's QAT step).
+Provides common training step patterns: standard, mixed precision, gradient
+accumulation and token-weighted. Domain cookbooks override with
+domain-specific steps (e.g. LamQuant's QAT step).
+
+**Per batch.** A step is `step_fn(model, optimizer, loss_fn, batch)`: it runs
+forward and backward, clips, calls `optimizer.step()`, and returns the loss
+(or `{"loss": loss, **metrics}`). That is how the trainer calls it when
+`grad_accum` is unset.
+
+**Under the trainer's `grad_accum`** the trainer takes one optimizer step per
+window of up to `grad_accum` micro-batches (the last window of an epoch may be
+shorter), and a step takes part in one of two ways:
+
+- It has `micro_loss(model, loss_fn, batch)`, which returns one micro-batch's
+  loss (or `{"loss": loss, **metrics}`) without a backward pass. The trainer
+  zeroes the gradients, runs backward on each micro-batch's loss times its
+  share of the window, and steps the optimizer. The share is `1 / len(window)`
+  unless the step has `window_weights(window)`, which returns one share per
+  micro-batch (`token_weighted` weights by loss tokens). The step's `clip`
+  (a `StepClip`) runs in an optimizer pre-step hook, once per window, on the
+  window's whole gradient. `standard` and `token_weighted` work this way.
+- It sets `window = True`, and the trainer calls it once per window with the
+  micro-batches as a list. The step then does everything itself, as KnightLM's
+  window steps do (zero the gradients, backward, clip, `optimizer.step()`).
+
+`mixed_precision` (its scaler) and `gradient_accumulation` (its own counter)
+take neither form, so the trainer refuses them with `grad_accum`. Whichever
+form, the trainer counts the optimizer steps actually taken with an optimizer
+post-step hook.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 
 from blut_core.registry import register_ingredient
 from blut_core.spec import IngredientSpec
+
+
+@dataclass(frozen=True)
+class StepClip:
+    """Gradient clipping before an optimizer step: the global norm to
+    `max_grad_norm` (off at 0), then each value to `grad_clip_value` (off
+    when None). `error_if_nonfinite` raises on a non-finite norm instead of
+    stepping on it."""
+    max_grad_norm: float = 0.0
+    grad_clip_value: Optional[float] = None
+    error_if_nonfinite: bool = False
+
+    def apply(self, params):
+        """Clip the gradients of `params`; returns the norm before clipping (a
+        tensor), or None when the norm is not clipped."""
+        import torch
+        params = list(params)
+        norm = None
+        if self.max_grad_norm > 0:
+            norm = torch.nn.utils.clip_grad_norm_(
+                params, self.max_grad_norm, error_if_nonfinite=self.error_if_nonfinite)
+        if self.grad_clip_value is not None:
+            torch.nn.utils.clip_grad_value_(params, self.grad_clip_value)
+        return norm
 
 
 def _forward(model, batch):
@@ -22,13 +73,18 @@ def _forward(model, batch):
     positionally binds the whole dict to `input_ids`, and the embedding layer
     rejects it.
     """
-    from collections.abc import Mapping
-
     from blut_core.lm_data import is_causal_lm
 
     if isinstance(batch, Mapping) and is_causal_lm(model):
         return model(**batch)
     return model(batch)
+
+
+def _micro_loss(model, loss_fn, batch):
+    """One micro-batch's loss, without a backward pass: what the trainer runs
+    for each micro-batch of a `grad_accum` window."""
+    output = _forward(model, batch)
+    return loss_fn(output, batch) if callable(loss_fn) else loss_fn
 
 
 # ---- Standard step (forward + backward + clip + step) -------------------
@@ -54,6 +110,10 @@ def _build_standard_step(cfg: StandardStepConfig):
         optimizer.step()
         return loss
 
+    # Under grad_accum the trainer runs the forward pass per micro-batch and
+    # applies the same clipping once per window (see the module docstring).
+    step_fn.micro_loss = _micro_loss
+    step_fn.clip = StepClip(cfg.max_grad_norm, cfg.grad_clip_value)
     return step_fn
 
 
@@ -145,6 +205,9 @@ def _build_grad_accum(cfg: GradAccumConfig):
             micro_step = 0
         return loss
 
+    # Read by the trainer: this many batches make one optimizer step, which
+    # sizes a per-step schedule and refuses the trainer's own grad_accum.
+    step_fn.accumulation_steps = cfg.accumulation_steps
     return step_fn
 
 
@@ -157,9 +220,85 @@ def _gradient_accumulation():
     )
 
 
+# ---- Token-weighted (loss tokens across the accumulation window) --------
+@dataclass(frozen=True)
+class TokenWeightedConfig:
+    """Each micro-batch's loss counts by its loss tokens: the window loss is
+    sum(loss_i * n_i) / N, with n_i the micro-batch's labels other than
+    `ignore_index` and N their sum over the window. This is the arithmetic of
+    KnightLM's language loss (joint.py `loss_segments`, `window_step`) and of
+    the hf_trainer image-text loop. `labels_key` names the labels in the
+    batch; a dotted key reaches into a nested batch (`lm.labels`). The clip
+    raises on a non-finite norm by default, as those loops do."""
+    max_grad_norm: float = 1.0
+    error_if_nonfinite: bool = True
+    labels_key: str = "labels"
+    ignore_index: int = -100
+
+
+def _loss_tokens(batch, key: str, ignore_index: int) -> int:
+    """The labels in `batch[key]` (a dotted key walks nested mappings) that
+    carry loss."""
+    import torch
+    value = batch
+    for part in key.split("."):
+        if not isinstance(value, Mapping) or part not in value:
+            raise KeyError(
+                f"token_weighted counts loss tokens in batch[{key!r}], which this "
+                "batch does not have; set labels_key")
+        value = value[part]
+    if not torch.is_tensor(value):
+        raise TypeError(
+            f"token_weighted needs batch[{key!r}] to be a tensor of labels, got "
+            f"{type(value).__name__}")
+    return int(value.ne(ignore_index).sum())
+
+
+def _build_token_weighted(cfg: TokenWeightedConfig):
+    clip = StepClip(cfg.max_grad_norm, None, cfg.error_if_nonfinite)
+
+    def window_weights(window):
+        counts = [_loss_tokens(b, cfg.labels_key, cfg.ignore_index) for b in window]
+        total = sum(counts)
+        if total == 0:
+            raise ValueError(
+                f"an accumulation window of {len(window)} micro-batches has no loss "
+                f"tokens (every {cfg.labels_key} is {cfg.ignore_index})")
+        return [n / total for n in counts]
+
+    def step_fn(model, optimizer, loss_fn, batch, **kwargs):
+        """One batch with its own optimizer step (no grad_accum): a window of
+        one, whose only micro-batch holds all of its loss tokens."""
+        window_weights([batch])  # refuses a batch without loss tokens
+        optimizer.zero_grad()
+        loss = _micro_loss(model, loss_fn, batch)
+        loss.backward()
+        clip.apply(model.parameters())
+        optimizer.step()
+        return loss
+
+    step_fn.micro_loss = _micro_loss
+    step_fn.window_weights = window_weights
+    step_fn.clip = clip
+    return step_fn
+
+
+@register_ingredient
+def _token_weighted():
+    return IngredientSpec(
+        name="token_weighted", kind="step", config_cls=TokenWeightedConfig,
+        # The weighting changes the gradient, unlike the stock steps above.
+        cache_relevant=True,
+        build=_build_token_weighted,
+    )
+
+
 # ---- Python (user code; see blut_core.custom) -----------------------------
 # Your own training step: the factory returns `step_fn(model, optimizer, loss_fn, batch) -> loss`;
-# it owns forward, backward, clipping and `optimizer.step()`.
+# it owns forward, backward, clipping and `optimizer.step()`. Under grad_accum
+# the callable either sets `window = True` (it is then called once per window
+# with the micro-batches as a list) or has `micro_loss` (and optionally
+# `window_weights` and `clip`); see the module docstring.
 def _build_python_step(cfg):
     from blut_core.custom import build_from_target
     return build_from_target(cfg.target, cfg.kwargs, "step")
