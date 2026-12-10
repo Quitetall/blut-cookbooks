@@ -185,6 +185,39 @@ file outside `code_dirs`, which the hash would not cover. Python caches and
 dot-entries (`.git`) are left out of the hash, and the trainer runs with
 `PYTHONDONTWRITEBYTECODE=1`. Checkpoints and resume work as for any other run.
 
+## Trainer contract v2
+
+What `blut_core.trainer` guarantees a project that runs its own training loop
+through the `python` ingredients above:
+
+- **Seeded before the build.** The trainer seeds Python's `random`, numpy (when
+  installed) and torch from `seed` before it builds any ingredient, so a model
+  factory that draws fresh weights (a new head, a projector) starts from the
+  same weights on every run with the same seed.
+- **Nested batches reach the device.** Every tensor in a batch is moved,
+  however it is nested in dicts, lists, tuples (named tuples keep their type)
+  and dataclasses. An `nn.Module` inside a batch is left where it is.
+- **A step may return metrics.** `step_fn` returns its loss, or
+  `{"loss": loss, **metrics}` with each metric a number or a one-element
+  tensor. Only `loss` is the step's loss (the epoch loss, `done`, divergence
+  checks). The metrics go on the step's `BLUT_METRIC` line, as epoch means on
+  the epoch line, and into the labels `blut log` shows (`step 5/20
+  head_loss=0.4100 head_top1=0.6250`, `epoch 1/3 loss=… head_loss=…`). Names
+  the trainer writes itself (`step`, `epoch`, `loss`, `lr`, `n_batches`,
+  `rank`, `skipped_batches`, `kind`, `phase`) are refused.
+
+| Argument | Meaning |
+|---|---|
+| `shuffle` | `false` draws batches in the dataset's order every epoch, for a run compared step by step with another loop. Default `true`: a fresh seeded order each epoch |
+| `skip_none_batches` | Skip a batch that `collate` returns as `None` (rows it cannot use, such as rows too long for the model) and report the count at the end of each epoch (`skipped_batches`). Unset, such a batch fails the run. Needs `collate` |
+| `dataset_lazy` | Index the JSONL dataset by line offset and read a row when a batch needs it, instead of reading the whole file into memory. JSONL only; a line that is not JSON fails when it is read |
+
+Each is a boolean and, left unset, is not part of the stage's arguments, so
+the cache key of a run that sets none of them is what it was before they
+existed. Under DDP the ranks skip a `None` batch together, and step metrics
+are averaged over the ranks. A resumed epoch keeps its skip count and its
+metric sums.
+
 ## Resuming an interrupted training stage
 
 With BLUT 0.2.0-alpha.2 or later, `train_model` and `train_model_on_split`

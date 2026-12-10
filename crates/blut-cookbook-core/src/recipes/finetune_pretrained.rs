@@ -234,6 +234,10 @@ fn train_args(args: &Args) -> TrainArgs {
         code_dirs: args.user_code.code_dirs.clone(),
         code_sha256: args.user_code.code_sha256.clone(),
         collate: args.user_code.collate.clone(),
+        // The trainer contract v2 options are not recipe arguments yet.
+        shuffle: None,
+        skip_none_batches: None,
+        dataset_lazy: None,
     }
 }
 
