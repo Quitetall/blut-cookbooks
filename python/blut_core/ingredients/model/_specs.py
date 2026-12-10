@@ -136,3 +136,21 @@ def _lora_adapter():
         build=_build_lora_adapter,
         requires=("pkg:peft", "pkg:transformers"),
     )
+
+
+# ---- Python (user code; see blut_core.custom) -----------------------------
+# Your own model: the factory returns an `nn.Module` (adapter, head, encoder, any mix).
+# Optimizers train only parameters with `requires_grad`, so freezing is the factory's job.
+def _build_python_model(cfg):
+    from blut_core.custom import build_from_target
+    return build_from_target(cfg.target, cfg.kwargs, "model")
+
+
+@register_ingredient
+def _python_model():
+    from blut_core.custom import PythonTargetConfig
+    return IngredientSpec(
+        name="python", kind="model", config_cls=PythonTargetConfig,
+        cache_relevant=True,
+        build=_build_python_model,
+    )

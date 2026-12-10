@@ -30,6 +30,22 @@ pub struct DatasetSelect {
     pub max_samples: Option<usize>,
 }
 
+/// Project code the training stage runs: `python` model, loss or step
+/// ingredients and a `collate` target, from hashed directories. See
+/// `train_model`'s arguments of the same names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UserCode {
+    /// Directories first on the trainer's `PYTHONPATH`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_dirs: Vec<std::path::PathBuf>,
+    /// Their hash (`train_model::code_dirs_sha256`); a mismatch is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sha256: Option<String>,
+    /// `"package.module:function"` collating raw rows into a batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collate: Option<String>,
+}
+
 /// Mid-stage checkpoints and retries for the training stage.
 ///
 /// The engine gives the training stage a checkpoint slot (engine CONTRACT.md

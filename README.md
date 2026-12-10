@@ -152,6 +152,39 @@ otherwise at the end of the epoch.
 The checkpoint these stages produce records the final loss the trainer
 reported, or none when it reported none (a run that trained no step).
 
+## Your own model, loss or step
+
+A run whose model, loss or training step is not a stock ingredient names its
+own Python: a `python` ingredient calls a factory `"package.module:attribute"`
+with `kwargs` and trains with what it returns. A model factory returns an
+`nn.Module` (optimizers train only parameters with `requires_grad`, so a frozen
+base and a trainable adapter or head is the factory's choice); a loss factory
+returns `loss_fn(output, batch)`; a step factory returns
+`step_fn(model, optimizer, loss_fn, batch) -> loss` and owns forward, backward,
+clipping and `optimizer.step()`. `collate` names a function that turns a list
+of raw dataset rows into a batch; a dict of tensors is moved to the device.
+
+```json
+{
+  "model": {"kind": "model", "name": "python",
+            "config": {"target": "myproj.heads:build", "kwargs": {"rank": 8}}},
+  "loss":  {"kind": "loss", "name": "python",
+            "config": {"target": "myproj.losses:joint", "kwargs": {"head_weight": 0.5}}},
+  "collate": "myproj.data:collate",
+  "code_dirs": ["/path/to/myproj-checkout"],
+  "code_sha256": "…"
+}
+```
+
+The code comes only from `code_dirs`, which go first on the trainer's
+`PYTHONPATH`, and the stage refuses to start unless `code_sha256` is the hash
+those directories have now (the refusal prints it). The hash is an argument,
+so it is part of the cache key: an edit to the code is a new run, never a
+stale cached checkpoint. The trainer also refuses a target that resolves to a
+file outside `code_dirs`, which the hash would not cover. Python caches and
+dot-entries (`.git`) are left out of the hash, and the trainer runs with
+`PYTHONDONTWRITEBYTECODE=1`. Checkpoints and resume work as for any other run.
+
 ## Resuming an interrupted training stage
 
 With BLUT 0.2.0-alpha.2 or later, `train_model` and `train_model_on_split`

@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from blut_core import build_ingredient, list_ingredients, status
+from blut_core.custom import check_config_targets, resolve
 from blut_core.lm_data import is_causal_lm, pack_token_blocks, texts_from_rows
 from blut_core.spec import KINDS
 
@@ -448,6 +449,9 @@ def load_config(config_path: str) -> dict:
 
 def build_all_ingredients(config: dict) -> dict:
     """Build all ingredients from the config."""
+    # User code (`python` ingredients, `collate`) must come from the hashed
+    # code_dirs when the stage set them; refuse before anything is built.
+    check_config_targets(config)
     ingredients = {}
 
     # Build model
@@ -579,7 +583,14 @@ def prepare_dataset(config: dict, rows: list, model):
     For a HuggingFace causal LM, text rows are tokenized with the model's own
     tokenizer and packed into `max_seq_len` blocks (see `blut_core.lm_data`).
     Any other model gets the rows untouched, as before, and `tokenizer` is None.
+    A `collate` target in the config (`"package.module:function"`) takes the
+    raw rows for any model: the user's code then owns tokenization.
     """
+    if config.get("collate"):
+        collate = resolve(config["collate"])
+        if not callable(collate):
+            raise TypeError(f"collate target {config['collate']!r} is not callable")
+        return rows, collate, None
     if not is_causal_lm(model):
         return rows, _keep_rows, None
 
