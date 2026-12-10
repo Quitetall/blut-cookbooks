@@ -21,7 +21,7 @@ pub struct MaterializeConversations;
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Args {
-    /// How far back to pull, in seconds. Recipes convert humantime
+    /// How far back to pull, in seconds. Recipes convert duration
     /// strings to seconds before constructing Args so the
     /// JsonSchema is a clean integer.
     pub since_seconds: u64,
