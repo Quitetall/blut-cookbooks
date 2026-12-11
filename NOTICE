@@ -7,33 +7,35 @@ This product includes software developed for the BLUT project.
 Licensing, and what it does and does not give you
 --------------------------------------------------------------------------
 
-This repository is NOT under a single license. Read this before assuming
-what you may do with it.
+Everything in this repository is Apache-2.0, apart from the vendored files
+listed under "Vendored source" below, which keep their own MIT notices.
 
-  crate                     license               path
+  component                 license               path
   ------------------------  --------------------  ---------------------------
   blut-cookbook-standard    Apache-2.0            . (repository root)
-  blut-cookbook-core        AGPL-3.0-or-later     crates/blut-cookbook-core
+  blut-cookbook-core        Apache-2.0            crates/blut-cookbook-core
+  blut-cookbook-sampling    Apache-2.0            crates/blut-cookbook-sampling
+  blut-core (Python)        Apache-2.0            python/
 
-`blut-cookbook-standard` is Apache-2.0. That covers THIS crate's own source.
+blut-cookbook-core was AGPL-3.0-or-later up to its 0.1.0 release on
+crates.io, which stays under that license. From the next release it is
+Apache-2.0, like the rest.
 
-**It does not make your combined work permissively licensed.** This crate
-exists to be linked against the BLUT engine (`blut`, github.com/Quitetall/blut),
-which is **AGPL-3.0-or-later**. The AGPL is a strong copyleft license with a
-network clause: if you distribute a work built from it, or offer it to users
-over a network, the AGPL's obligations apply to that combined work — including
-making the corresponding source available. Apache-2.0 on this crate does not
-switch that off, and nothing here should be read as suggesting it does.
+**That does not make your combined work permissively licensed.** These crates
+exist to be linked against the BLUT engine (`blut`, github.com/Quitetall/blut),
+which is **AGPL-3.0-or-later**. A binary that links the engine is a combined
+work, and the AGPL's terms apply to it. The AGPL is a strong copyleft license
+with a network clause: if you distribute a work built from the engine, or
+offer it to users over a network, the AGPL's obligations apply to that
+combined work, including making the corresponding source available.
+Apache-2.0 on the code here does not switch that off, and nothing here should
+be read as suggesting it does.
 
-The reason both licenses appear at all is that the copyright holder is the
-same for all of it and may license their own code more than one way. What a
-DOWNSTREAM user receives is the intersection: you get Apache-2.0 terms for the
-code in this crate, and AGPL terms for anything you build that incorporates
-the engine.
-
-If you want the permissive parts without the copyleft obligations, you need a
-build that does not link the AGPL engine. This crate is not that build — its
-whole purpose is the engine's backend seam.
+What a DOWNSTREAM user receives is the intersection: Apache-2.0 terms for the
+code in this repository, and AGPL terms for anything built that incorporates
+the engine. If you want the permissive parts without the copyleft obligations,
+you need a build that does not link the AGPL engine. The Rust crates here are
+not that build: their whole purpose is the engine's backend seam.
 
 --------------------------------------------------------------------------
 Third-party dependencies
@@ -44,3 +46,18 @@ Dependency licenses are enforced in CI by `cargo-deny` (the `deny` job in
 outside the allowed set. That check
 covers the dependency graph; it does not and cannot decide the question above,
 which is about how THIS code is combined with the engine.
+
+--------------------------------------------------------------------------
+Vendored source
+--------------------------------------------------------------------------
+
+Two optimizer files under python/blut_core/ingredients/optimizer/ are
+vendored from upstream projects, each under the MIT License. The copyright
+notice and permission notice are kept in the header of each file:
+
+  soap_optimizer.py    SOAP, github.com/nikhilvyas/SOAP
+                       Copyright (c) 2024 Nikhil Vyas
+  muon_optimizer.py    Muon, github.com/KellerJordan/Muon
+                       Copyright (c) 2024 Keller Jordan
+
+Everything else in python/ is Apache-2.0, as python/pyproject.toml says.

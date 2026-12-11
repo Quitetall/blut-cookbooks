@@ -38,7 +38,7 @@ fn plan(dataset: &Path) -> PlanSpec {
         "nodes": [
             {"stage": "load_dataset", "args": {"path": dataset}},
             {"stage": "train_model", "args": {
-                "model": ingredient("model", "custom_module"),
+                "model": ingredient("model", "from_pretrained"),
                 "optimizer": ingredient("optimizer", "adamw"),
                 "scheduler": ingredient("scheduler", "constant"),
                 "loss": ingredient("loss", "mse"),

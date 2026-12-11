@@ -74,7 +74,7 @@ def blut_env(work: Path, **extra: str) -> dict:
 def plan(work: Path, dataset: Path, name: str, timeout: dict | None) -> Path:
     ing = lambda kind, n: {"kind": kind, "name": n, "config": {}}  # noqa: E731
     train = {"stage": "train_model",
-             "args": {"model": ing("model", "custom_module"),
+             "args": {"model": ing("model", "from_pretrained"),
                       "optimizer": ing("optimizer", "adamw"),
                       "scheduler": ing("scheduler", "constant"),
                       "loss": ing("loss", "mse"),
