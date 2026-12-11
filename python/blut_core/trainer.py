@@ -205,12 +205,12 @@ def _ddp_shard_dataset(dataset, batch_size: int, seed: int, dl_kwargs: dict = No
     return sampler, loader
 
 
-def _params_sha256(model) -> str:
-    """sha256 over every parameter and buffer, in name order, as raw bytes."""
+def _tensors_sha256(named_tensors) -> str:
+    """sha256 over the named tensors, in name order, as raw bytes."""
     import hashlib
     import torch
     h = hashlib.sha256()
-    for name, tensor in sorted(model.state_dict().items()):
+    for name, tensor in sorted(named_tensors, key=lambda item: item[0]):
         h.update(name.encode())
         # Reinterpret as bytes first: numpy has no bfloat16.
         raw = tensor.detach().to("cpu").contiguous().view(-1).view(torch.uint8)
@@ -218,17 +218,39 @@ def _params_sha256(model) -> str:
     return h.hexdigest()
 
 
+def _params_sha256(model) -> str:
+    """sha256 over every parameter, in name order, as raw bytes. Buffers are
+    left out: a BatchNorm's running statistics come from each rank's own
+    batches, so they differ between healthy replicas."""
+    return _tensors_sha256(model.named_parameters())
+
+
 def _check_replicas_agree(model) -> str:
-    """DDP keeps one replica per rank and they must stay bit-identical. Every
-    rank hashes its parameters and rank 0 refuses to save if any differ, so a
-    replica that silently diverged (a skipped all-reduce, a rank that trained
-    on different data) fails the run instead of shipping one rank's weights."""
+    """DDP keeps one replica per rank and their parameters must stay
+    bit-identical. Every rank hashes its parameters and rank 0 refuses to save
+    if any differ, so a replica that silently diverged (a skipped all-reduce, a
+    rank that trained on different data) fails the run instead of shipping one
+    rank's weights.
+
+    Buffers are not compared: DDP broadcasts them from rank 0 at each forward,
+    but a BatchNorm's running statistics are updated from each rank's own last
+    batch, so they differ between healthy replicas. When they do, rank 0
+    prints one warning naming them (model.pt holds rank 0's)."""
     import torch.distributed as dist
     mine = _params_sha256(model)
     hashes = [None] * _ddp_world_size()
     dist.all_gather_object(hashes, mine)
     if len(set(hashes)) != 1:
         raise RuntimeError(f"DDP replicas diverged; parameter sha256 per rank: {hashes}")
+    buffers = {name: _tensors_sha256([(name, b)]) for name, b in model.named_buffers()}
+    if buffers:
+        per_rank = [None] * _ddp_world_size()
+        dist.all_gather_object(per_rank, buffers)
+        differ = sorted(n for n in buffers if len({r[n] for r in per_rank}) != 1)
+        if differ and _is_rank0():
+            print("[trainer] warning: buffers differ across ranks (a BatchNorm's running "
+                  f"statistics come from each rank's own batches): {', '.join(differ)}; "
+                  "model.pt holds rank 0's")
     if _is_rank0():
         print(f"[trainer] replicas agree across {len(hashes)} ranks: params sha256 {mine}")
         return {"params_sha256": mine, "ranks": len(hashes)}
