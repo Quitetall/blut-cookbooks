@@ -14,6 +14,7 @@ what you may do with it.
   ------------------------  --------------------  ---------------------------
   blut-cookbook-standard    Apache-2.0            . (repository root)
   blut-cookbook-core        AGPL-3.0-or-later     crates/blut-cookbook-core
+  blut-cookbook-sampling    Apache-2.0            crates/blut-cookbook-sampling
 
 `blut-cookbook-standard` is Apache-2.0. That covers THIS crate's own source.
 
@@ -44,3 +45,18 @@ Dependency licenses are enforced in CI by `cargo-deny` (the `deny` job in
 outside the allowed set. That check
 covers the dependency graph; it does not and cannot decide the question above,
 which is about how THIS code is combined with the engine.
+
+--------------------------------------------------------------------------
+Vendored source
+--------------------------------------------------------------------------
+
+Two optimizer files under python/blut_core/ingredients/optimizer/ are
+vendored from upstream projects, each under the MIT License. The copyright
+notice and permission notice are kept in the header of each file:
+
+  soap_optimizer.py    SOAP, github.com/nikhilvyas/SOAP
+                       Copyright (c) 2024 Nikhil Vyas
+  muon_optimizer.py    Muon, github.com/KellerJordan/Muon
+                       Copyright (c) 2024 Keller Jordan
+
+Everything else in python/ is Apache-2.0, as python/pyproject.toml says.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Cautious decoupled weight decay (ADR 0030) — shared optimizer kernel.
 
 SPECULATIVE, flag-gated default-off. The same per-entry fold is used by SOAP
