@@ -265,6 +265,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "blut-cookbook-sampling"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blut",
+ "rand 0.8.6",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "blut-cookbook-standard"
 version = "0.3.0"
 dependencies = [

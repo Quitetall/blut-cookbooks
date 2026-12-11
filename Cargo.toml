@@ -9,7 +9,7 @@
 # (generic LLM) and blut-lamquant (EEG codec, for its `hf_sft` recipe) —
 # depend on this crate. See [[project_blut_cookbook_split]].
 [workspace]
-members = [".", "crates/blut-cookbook-core"]
+members = [".", "crates/blut-cookbook-core", "crates/blut-cookbook-sampling"]
 resolver = "2"
 
 [package]
