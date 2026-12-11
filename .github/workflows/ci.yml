@@ -63,12 +63,14 @@ jobs:
           python-version: "3.12"
       # CPU torch: the trainer and step tests need it, a GPU they do not.
       # Until this job existed the Python suite ran nowhere, and two of its
-      # tests had been failing against a script deleted in August.
+      # tests had been failing against a script deleted in August. peft and
+      # pillow are the image-text tests' imports: without them those tests
+      # skip (pytest.importorskip) and the job still passes.
       - run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install pytest transformers
-      - run: python -m pytest -q python
+          python -m pip install pytest transformers peft pillow
+      - run: python -m pytest -q -rs python
         env:
           PYTHONPATH: python
 
