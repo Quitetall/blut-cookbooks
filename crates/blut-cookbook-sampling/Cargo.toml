@@ -1,0 +1,37 @@
+# blut-cookbook-sampling — the BLUT sampling cookbook
+#
+# Decides which rows a training run sees: mixes datasets by ratio or count,
+# splits so that no group (a game, a document, a patient) lands on both sides,
+# and subsamples, all seeded and reproducible. Every stage writes a report of
+# what it took from where. Domain cookbooks register it beside their own.
+#
+# Package name: blut-cookbook-sampling (parent · child · child naming).
+[package]
+name = "blut-cookbook-sampling"
+version = "0.3.0"
+edition = "2024"
+authors = ["Brian Lam"]
+license = "Apache-2.0"
+description = "BLUT sampling cookbook — seeded dataset mixtures, group-aware splits, and subsampling with provenance reports."
+rust-version = "1.100"
+repository = "https://github.com/Quitetall/blut-cookbooks"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "blut-sampling"
+path = "src/main.rs"
+
+[dependencies]
+blut = { version = "=0.3.0-alpha.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+async-trait = "0.1"
+rand = "0.8"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"

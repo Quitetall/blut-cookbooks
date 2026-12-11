@@ -8,6 +8,7 @@ runtime they launch.
 |---|---|---|
 | `blut-cookbook-standard` | `blut-standard` | Generic-LLM stages (materialize, filter, split, SFT/DPO training, LoRA merge, GGUF conversion, evaluation, the adapters that put a dataset behind the engine's checks) and the `hf_trainer` and `lamu` training backends |
 | `blut-cookbook-core` | `blut-core` | Generic ML recipes — `train_from_dataset`, `finetune_pretrained`, `eval_only` — built from swappable Python ingredients |
+| `blut-cookbook-sampling` | `blut-sampling` | Which rows a run sees: seeded mixtures by ratio or count, train/eval splits that keep groups whole, stratified samples, each with a report of what it took from where |
 
 `python/blut_core` is the Python runtime both crates launch: the ingredient
 registry (models, optimizers, schedulers, losses, training steps), the generic
@@ -102,6 +103,41 @@ after it runs; `"warn"` records the breach and continues. `check_jsonl` checks
 only the row count, so a malformed row that keeps the count in bounds passes.
 `assert` compares the `actual` value written in its arguments; nothing feeds
 it a measured one. Compiled recipes of either backend can use the same stages.
+
+## Sampling a dataset
+
+`blut-cookbook-sampling` has three stages. Each is seeded, copies the rows it
+keeps byte for byte, and writes a JSON report beside its output.
+
+- `mix_datasets` draws from several JSONL datasets, given as registered names or
+  paths. Give every source `rows`, or every source a `weight` plus `total_rows`;
+  with weights and no total, it takes the largest mixture the sources can fill
+  without repeating a row. A source asked for more rows than it holds is
+  refused unless `upsample` is set. `mix.json` records each source's path,
+  sha256, rows available and rows taken. When every source names a `licence`,
+  `metadata.json` holds the `{"sources": [...]}` declaration BLUT's dataset
+  registry reads, so the mixture can be registered with its licences.
+- `group_split` splits train from eval so that rows sharing a value in any of
+  `keys` land on the same side, then checks that no value is on both.
+  `split.json` reports the largest group: if one group holds most of the rows,
+  a key joins too much and the split cannot reach its target.
+- `sample_rows` takes `rows` or a `fraction` without repeats, optionally keeping
+  each value of `stratify_by` at its share.
+
+```sh
+blut-sampling recipe run mix_and_split --args '{
+  "mix": {"seed": 1, "total_rows": 100000, "sources": [
+    {"id": "games",  "registered_name": "games-2026-09", "weight": 0.5, "licence": "CC0-1.0"},
+    {"id": "rules",  "path": "/data/rules.jsonl",        "weight": 0.3, "licence": "CC0-1.0"},
+    {"id": "book",   "path": "/data/book.jsonl",         "weight": 0.2, "licence": "LicenseRef-public-domain-us"}]},
+  "split": {"keys": ["game_id", "position"], "eval_ratio": 0.05, "seed": 1}
+}'
+```
+
+`mix_datasets` takes no input artifact, so its cache key is its arguments: a
+file changed in place under the same path is not noticed by a cached run. A
+registered source is checked against its registered sha256 whenever the stage
+runs; give a path source `expect_sha256` to put its bytes in the key.
 
 ## Distributed training
 
