@@ -67,10 +67,85 @@ or `constant_with_warmup`, with the same curves as `transformers.get_scheduler`.
 
 It advances when the optimizer steps, so a step that accumulates gradients
 moves it once per update, and a resumed run continues from the step it stopped
-at. Its length defaults to the run's optimizer steps: one per batch, or one per
-`accumulation_steps` batches with the `gradient_accumulation` step. A custom
-step that accumulates should set `total_steps`; a run that ends with the
-schedule at a different step prints a warning.
+at. Its length defaults to the run's optimizer steps, which the trainer counts
+once the data loader exists:
+
+- one per batch, by default;
+- one per window with `grad_accum` (an epoch's last, shorter window counts as
+  one), so `ceil(batches per epoch / grad_accum)` per epoch;
+- one per `accumulation_steps` batches with the `gradient_accumulation` step;
+- capped by `max_steps`.
+
+A custom step that accumulates on its own should set `total_steps`; a run that
+ends with the schedule at a different step prints a warning.
+
+## Optimizer steps, EMA and output options
+
+`train_model` and `train_model_on_split` take these options in their stage
+arguments. They are not in the `train_from_dataset` recipe's schema (`recipe
+show` lists only that recipe's own arguments), so they are set in a plan file
+with `blut-core plan run <file>`, and `blut-core plan check <file>` refuses an
+unknown argument before anything runs. A run that sets none of them has the
+arguments, cache key and checkpoint fingerprint it had before they existed.
+
+```json
+{
+  "name": "sft_accum",
+  "nodes": [
+    {"stage": "load_dataset", "args": {"path": "data/train.jsonl"}},
+    {"stage": "train_model", "args": {
+      "model":     {"kind": "model", "name": "from_pretrained",
+                    "config": {"model_name": "HuggingFaceTB/SmolLM2-135M"}},
+      "optimizer": {"kind": "optimizer", "name": "adamw", "config": {"lr": 1e-4}},
+      "scheduler": {"kind": "scheduler", "name": "per_step",
+                    "config": {"schedule": "cosine", "warmup_ratio": 0.03}},
+      "loss":      {"kind": "loss", "name": "causal_lm", "config": {}},
+      "step":      {"kind": "step", "name": "token_weighted",
+                    "config": {"max_grad_norm": 1.0}},
+      "ema":       {"kind": "ema", "name": "exponential", "config": {"decay": 0.999}},
+      "epochs": 3, "batch_size": 8, "max_seq_len": 256,
+      "grad_accum": 4, "max_steps": 500,
+      "min_vram_mib": 20000
+    }}
+  ],
+  "edges": [[0, 1]]
+}
+```
+
+| Argument | Meaning |
+|---|---|
+| `grad_accum` | Accumulate gradients over this many batches per optimizer step. Each batch's loss is divided by its window's length (an epoch's last, shorter window by its own), the optimizer steps once per window, and steps, checkpoints, `max_steps` and the schedulers then count windows. Needs a step that takes a window: `standard`, `token_weighted`, or a `python` step that declares one. The `mixed_precision` and `gradient_accumulation` steps accumulate or scale on their own and are refused with it. Under DDP every micro-batch but a window's last skips the gradient all-reduce |
+| `max_steps` | Stop after this many steps: optimizer steps (windows) with `grad_accum`, batches without it. Asking for more than the epochs hold is refused. With the `gradient_accumulation` step it is refused too; use `grad_accum` with the `standard` step. A per-step scheduler is sized to it. Unset: every epoch runs to its end |
+| `ema` | An `ema` ingredient (`exponential` with a `decay`, or `model_average`), updated after every optimizer step that really ran, and written to `ema.pt` beside `model.pt`. A buffer the average does not carry (running statistics) is taken from the trained model |
+
+Both the `standard` and the `token_weighted` step clip the gradient, and with
+`grad_accum` the clip runs once per window, on the window's whole gradient.
+`standard` takes `max_grad_norm` (default 1.0, off at 0) and `grad_clip_value`.
+`token_weighted` weights each micro-batch's loss by its loss tokens, the
+labels in `labels_key` (default `labels`; a dotted key reaches into a nested
+batch) that are not `ignore_index` (default -100): the window loss is
+`sum(loss_i * n_i) / N`, the arithmetic of the HuggingFace image-text loop. It
+clips by `max_grad_norm` and, unlike `standard`, raises on a non-finite norm
+(`error_if_nonfinite`, default true). A window with no loss tokens is
+refused.
+
+The output and resource options:
+
+| Argument | Meaning |
+|---|---|
+| `trainable_only` | Write only the trainable state into the mid-stage checkpoints and `model.pt`: every parameter with `requires_grad` (with its optimizer state, in a checkpoint) and every buffer. The frozen parameters are recorded by name, shape and dtype, and a resume refuses a model whose frozen base differs or whose trainable set differs from the checkpoint's. For an adapter or head on a large frozen base: the model ingredient rebuilds the base. Refused with `ema` and with distributed FSDP |
+| `export` | After training, export the model into `checkpoint/export/` with a `checkpoint` ingredient: `save_adapter` (a peft model's adapter), `merge_lora` (the LoRA merged into its base and saved as a standalone model), or `python` (a factory in `code_dirs` returning `export(model, export_dir, summary)`). Rank 0 runs it once, after `model.pt` and `hf/` are written; a failed export fails the stage. Refused with distributed FSDP, and a `python` export needs `code_dirs` |
+| `min_vram_mib` | Free VRAM, in MiB, that each GPU granted to the stage must have. It goes into the stage's GPU request, where the engine's admission reads it; the trainer never sees it. At least 1, and refused on a `cpu` run. Unset: any device |
+
+```json
+{"model":  {"kind": "model", "name": "lora_adapter",
+            "config": {"base_model": "HuggingFaceTB/SmolLM2-135M", "r": 8}},
+ "trainable_only": true,
+ "export": {"kind": "checkpoint", "name": "save_adapter", "config": {}}}
+```
+
+(Those three keys go in the `train_model` arguments beside the optimizer,
+scheduler, loss and `epochs` of the plan above.)
 
 ## Guarding a dataset
 
@@ -177,7 +252,11 @@ and `hf_dpo_train` stages take the same `nproc_per_node` and `nnodes`.
 `blut-core log <job>` prints a training stage's progress and `blut-core jobs`
 its latest step and loss, read from the updates the stage forwards in the
 engine's trainer format. `vram` is the GPU memory the trainer's process holds
-(0 off the GPU). No value a trainer did not measure is filled in.
+after the step (0 off the GPU), not its peak. The step records the trainer
+writes as `BLUT_METRIC` lines also carry `vram_peak_mb`,
+from `torch.cuda.max_memory_reserved()` (the most the process has reserved so
+far); on the CPU the field is absent. No value a trainer did not measure is
+filled in.
 
 - `train_model` and `train_model_on_split` forward each step logged by
   `log_every_steps` (its loss, the optimizer's learning rate), each checkpoint
@@ -255,7 +334,7 @@ through the `python` ingredients above:
   the epoch line, and into the labels `blut log` shows (`step 5/20
   head_loss=0.4100 head_top1=0.6250`, `epoch 1/3 loss=… head_loss=…`). Names
   the trainer writes itself (`step`, `epoch`, `loss`, `lr`, `n_batches`,
-  `rank`, `skipped_batches`, `kind`, `phase`) are refused.
+  `rank`, `skipped_batches`, `vram_peak_mb`, `kind`, `phase`) are refused.
 
 | Argument | Meaning |
 |---|---|
@@ -277,6 +356,18 @@ runs again: after a retry, after `blut-core plan resume <job>`, or when a Slurm
 batch job that ran the recipe is requeued and runs it again. The engine keys the
 checkpoint directory by the stage's arguments and inputs, so a changed config or
 dataset starts from step 0. See the engine's `CONTRACT.md` §8.
+
+Which command can resume a job depends on how it was launched (measured with
+`blut-core` 0.3.0-alpha.2):
+
+- A job from `recipe run` resumes with `plan resume <job>`.
+- A job from `plan run <file>` records its plan, and `plan resume <job>`
+  runs that plan again in the same job directory, refusing it when the code
+  identity changed or a node that must not run twice already ran.
+- A job from `recipe declare <file> --run` records no plan, and `plan resume`
+  refuses it ("launched from a plan file ... Launch the file again"). Launch
+  the file again: the stage's arguments and inputs are the same, so it takes
+  the same checkpoint slot and resumes from the newest checkpoint.
 
 | Argument | Meaning |
 |---|---|
