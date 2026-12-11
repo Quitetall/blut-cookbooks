@@ -325,11 +325,13 @@ fn check_step_options(args: &Args) -> Result<(), StageError> {
 }
 
 /// Whether these arguments run user code: a `python` model, loss or step
-/// ingredient, a `python` export, or a `collate` target.
+/// ingredient, a `custom_module` model (which imports `module_path` from the
+/// user's code), a `python` export, or a `collate` target.
 fn uses_user_code(args: &Args) -> bool {
     [&args.model, &args.loss, &args.step]
         .iter()
         .any(|ing| ing.name == "python")
+        || args.model.name == "custom_module"
         || args.export.as_ref().is_some_and(|ing| ing.name == "python")
         || args.collate.is_some()
 }
@@ -379,8 +381,8 @@ pub fn code_dirs_sha256(dirs: &[std::path::PathBuf]) -> std::io::Result<String> 
 fn check_user_code(args: &Args) -> Result<(), StageError> {
     if uses_user_code(args) && args.code_dirs.is_empty() {
         return Err(StageError::BadInput(
-            "a python ingredient or collate needs code_dirs: the directories \
-             holding that code, which the stage hashes into its cache key"
+            "a python ingredient, a custom_module model or collate needs \
+             code_dirs: the directories holding that code, which the stage hashes into its cache key"
                 .into(),
         ));
     }
@@ -1490,6 +1492,100 @@ mod tests {
         assert_eq!(code_dirs_sha256(&dirs).unwrap(), before);
         std::fs::write(code.path().join("pkg/extra.py"), "").unwrap();
         assert_ne!(code_dirs_sha256(&dirs).unwrap(), before);
+    }
+
+    /// Issue #17: a `custom_module` model imports the user's code, so it is
+    /// refused without `code_dirs`, like a `python` ingredient.
+    fn custom_module_args(code: &std::path::Path, sha: Option<String>) -> Args {
+        let mut args = minimal_args();
+        args.model = IngredientCfg {
+            kind: "model".into(),
+            name: "custom_module".into(),
+            config: serde_json::json!({"module_path": "pkg.losses.Net"}),
+        };
+        args.code_dirs = vec![code.to_path_buf()];
+        args.code_sha256 = sha;
+        args
+    }
+
+    #[tokio::test]
+    async fn a_custom_module_without_code_dirs_is_refused() {
+        let code = user_code();
+        let mut args = custom_module_args(code.path(), None);
+        args.code_dirs.clear();
+        for r in [
+            TrainModel.preflight(&args).await,
+            TrainModelOnSplit.preflight(&args).await,
+        ] {
+            assert!(
+                matches!(&r, Err(StageError::BadInput(m))
+                    if m.contains("needs code_dirs") && m.contains("custom_module")),
+                "got {r:?}"
+            );
+        }
+    }
+
+    /// Edit the module, keep the arguments: the old arguments are refused,
+    /// and the arguments that match the edited code have a different cache
+    /// key (the canonical bytes the engine keys on).
+    #[tokio::test]
+    async fn editing_a_custom_module_changes_the_cache_key() {
+        let canon = |a: &Args| {
+            blut::framework::CacheHandle::canonical_json_bytes(&serde_json::to_value(a).unwrap())
+        };
+        let code = user_code();
+        let sha1 = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        let before = custom_module_args(code.path(), Some(sha1));
+        TrainModel.preflight(&before).await.unwrap();
+
+        std::fs::write(
+            code.path().join("pkg/losses.py"),
+            "import torch\n\nclass Net(torch.nn.Module):\n    pass\n",
+        )
+        .unwrap();
+        let r = TrainModel.preflight(&before).await;
+        assert!(
+            matches!(&r, Err(StageError::BadInput(m)) if m.contains("does not match")),
+            "same arguments after the edit: {r:?}"
+        );
+        let sha2 = code_dirs_sha256(&[code.path().to_path_buf()]).unwrap();
+        let after = custom_module_args(code.path(), Some(sha2));
+        TrainModel.preflight(&after).await.unwrap();
+        assert_ne!(
+            canon(&before),
+            canon(&after),
+            "the edit must change the key"
+        );
+    }
+
+    /// Runs without a `custom_module` keep their canonical bytes: a
+    /// `from_pretrained` run with no code_dirs serializes exactly as it did
+    /// before this check existed.
+    #[test]
+    fn runs_without_custom_module_keep_their_canonical_arguments() {
+        let canon = blut::framework::CacheHandle::canonical_json_bytes(
+            &serde_json::to_value(minimal_args()).unwrap(),
+        );
+        assert_eq!(
+            String::from_utf8(canon).unwrap(),
+            r#"{"batch_size":32,"device":"cuda","epochs":1,"lora_rank":null,"loss":{"config":{},"kind":"loss","name":"causal_lm"},"model":{"config":{},"kind":"model","name":"from_pretrained"},"nnodes":1,"nproc_per_node":1,"optimizer":{"config":{},"kind":"optimizer","name":"adamw"},"parallel_strategy":"ddp","scheduler":{"config":{},"kind":"scheduler","name":"constant"},"seed":42,"step":{"config":{},"kind":"step","name":"standard"}}"#
+        );
+    }
+
+    /// `tests/contained_e2e/windows.py` recomputes this hash in Python; both
+    /// must agree on this tree.
+    #[test]
+    fn the_hash_matches_the_python_reimplementation() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("pkg")).unwrap();
+        std::fs::create_dir_all(td.path().join(".git")).unwrap();
+        std::fs::write(td.path().join("pkg/a.py"), "x").unwrap();
+        std::fs::write(td.path().join("b.py"), "y").unwrap();
+        std::fs::write(td.path().join(".git/c"), "z").unwrap();
+        assert_eq!(
+            code_dirs_sha256(&[td.path().to_path_buf()]).unwrap(),
+            "5083887214013b95d04a200da30ac4e1fb8d3fc3d0e9c82707dff07504878e1c"
+        );
     }
 
     #[test]

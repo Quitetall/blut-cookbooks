@@ -23,10 +23,12 @@ Usage: python windows.py --blut <path to blut-core.exe> --work <empty dir>
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -165,12 +167,35 @@ def run_train(blut: Path, work: Path, dataset: Path) -> None:
     ok(f"output: {weights[0].stat().st_size} byte checkpoint, held-out loss {loss:.4f}")
 
 
+def code_sha256(directory: Path) -> str:
+    """The hash `train_model` keys its cache on for one code directory: the
+    SHA-256 of one `0\0<path>\0<file sha256>` line per file, sorted by path
+    (stage code: `code_dirs_sha256`; Python caches and dot-entries skipped)."""
+    files = sorted(
+        (path.relative_to(directory).as_posix(), path)
+        for path in directory.rglob("*")
+        if path.is_file()
+        and not any(part.startswith(".") or part == "__pycache__"
+                    for part in path.relative_to(directory).parts)
+        and path.suffix != ".pyc")
+    manifest = "".join(
+        f"0\0{rel}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+        for rel, path in files)
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
 def hanging_plan(work: Path, dataset: Path, pid_file: Path, name: str,
                  timeout: dict | None) -> Path:
-    train = {"stage": "train_model",
-             "args": ingredients({"kind": "model", "name": "custom_module",
-                                  "config": {"module_path": "hang_probe.HangingNet",
-                                             "init_kwargs": {"pid_file": str(pid_file)}}})}
+    # custom_module imports user code, so train_model wants it in code_dirs.
+    code = work / "hang_code"
+    code.mkdir(exist_ok=True)
+    shutil.copy(HERE / "hang_probe.py", code / "hang_probe.py")
+    args = ingredients({"kind": "model", "name": "custom_module",
+                        "config": {"module_path": "hang_probe.HangingNet",
+                                   "init_kwargs": {"pid_file": str(pid_file)}}})
+    args["code_dirs"] = [str(code)]
+    args["code_sha256"] = code_sha256(code)
+    train = {"stage": "train_model", "args": args}
     if timeout is not None:
         train["timeout"] = timeout
     plan = {"name": name,
