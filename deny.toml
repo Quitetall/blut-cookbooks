@@ -16,8 +16,8 @@ ignore = [
 
 [licenses]
 confidence-threshold = 0.8
-# AGPL-3.0-or-later is the engine's license, and this workspace's
-# blut-cookbook-core crate. NOTICE explains the split.
+# AGPL-3.0-or-later is the license of the blut engine, a dependency of every
+# crate here. NOTICE explains what that means for a combined work.
 allow = [
     "0BSD",
     "AGPL-3.0-or-later",
