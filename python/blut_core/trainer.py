@@ -85,6 +85,16 @@ def _vram_mb(device) -> int:
     return int(torch.cuda.memory_allocated(device) / (1024 * 1024))
 
 
+def _vram_peak_mb(device) -> "int | None":
+    """The most GPU memory this process has reserved on ``device`` (the
+    caching allocator's peak, what the driver was asked for), in MiB; None
+    off the GPU. ``_vram_mb`` is what is allocated after the step, not this."""
+    import torch
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return int(torch.cuda.max_memory_reserved(device) / (1024 * 1024))
+
+
 def _report_step(step: int, total: int, loss: float, lr, vram_mb: int) -> None:
     """One logged step. The engine's step update needs a finite loss and a
     learning rate; a step without them is reported as a heartbeat that names
@@ -1136,7 +1146,7 @@ def _to_device(batch, device):
 #: that reported one of them would overwrite the trainer's value.
 RESERVED_METRICS = frozenset(
     {"kind", "phase", "step", "epoch", "loss", "lr", "n_batches", "n_steps", "rank",
-     "skipped_batches"})
+     "skipped_batches", "vram_peak_mb"})
 
 
 def _split_step_result(result):
@@ -1691,6 +1701,9 @@ def train_loop(config: dict, ingredients: dict, dataset):
                         record = {"step": global_step, "loss": value, "epoch": epoch, **values}
                         if log_step_lr and lr_now is not None:
                             record["lr"] = lr_now
+                        peak = _vram_peak_mb(rank_dev)
+                        if peak is not None:
+                            record["vram_peak_mb"] = peak
                         emit(record, kind="step")
                         line = f"[trainer] step {global_step}/{total_steps} loss={value:.4f}"
                         print(f"{line} {_format_metrics(values)}" if values else line)
