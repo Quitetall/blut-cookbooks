@@ -18,8 +18,16 @@ Wire schema (matches `runner::StatusLine`):
   {"kind":"saved","path":str}
   {"kind":"done","checkpoint_dir":str,"final_loss":float}
   {"kind":"failed","error":str}
+  {"kind":"metrics","step":int,"values":{str:float,...}}
   image_text adds optional step fields `grad_norm`, `tokens_per_second`, and
   {"kind":"resumed","step":int,"path":str}.
+
+A `metrics` line carries every finite number one HF log event holds (loss,
+grad_norm, epoch, eval_* and the rest), one line per event. The Rust runner
+forwards it to the engine as a raw stage step, which `blut results` folds and
+`blut log` skips. Reporting goes over this wire and not through
+`blut_sdk.track`: blut_sdk is AGPL and this wrapper ships in an Apache-2.0
+crate. `report_to` stays empty.
 
 Auto-managed venv contract: this script only imports packages
 listed in `runner::REQUIRED_PKGS`. New dep = bump
@@ -30,6 +38,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import sys
 import traceback
@@ -100,6 +109,26 @@ class _LogLines:
             "vram_mb": _vram_mb(),
         })
         return out
+
+
+def metrics_line(logs: Optional[Dict[str, Any]], step: int) -> Optional[Dict[str, Any]]:
+    """The ``metrics`` line for one HF log event: its finite numeric values by
+    name, or None when it holds none. A value that is not finite is left out
+    (JSON has no NaN); a non-finite loss still reaches the engine as the
+    ``diverged`` line ``_LogLines`` writes. ``step`` and ``total`` are the
+    line's coordinates, never values."""
+    values: Dict[str, float] = {}
+    for key, value in (logs or {}).items():
+        if key in ("step", "total") or isinstance(value, bool):
+            continue
+        if not isinstance(value, numbers.Real):
+            continue
+        number = float(value)
+        if math.isfinite(number):
+            values[str(key)] = number
+    if not values:
+        return None
+    return {"kind": "metrics", "step": step, "values": values}
 
 
 def emit(line: Dict[str, Any]) -> None:
@@ -261,7 +290,11 @@ def run_sft(spec: Dict[str, Any]) -> None:
             self.log_lines.total = int(state.max_steps or 0)
 
         def on_log(self, args, state, control, logs=None, **kwargs):
-            for line in self.log_lines.lines(logs, int(state.global_step or 0)):
+            step = int(state.global_step or 0)
+            metrics = metrics_line(logs, step)
+            if metrics is not None:
+                emit(metrics)
+            for line in self.log_lines.lines(logs, step):
                 emit(line)
 
         def on_save(self, args, state, control, **kwargs):
@@ -345,7 +378,11 @@ def run_dpo(spec: Dict[str, Any]) -> None:
             self.log_lines.total = int(state.max_steps or 0)
 
         def on_log(self, args, state, control, logs=None, **kwargs):
-            for line in self.log_lines.lines(logs, int(state.global_step or 0)):
+            step = int(state.global_step or 0)
+            metrics = metrics_line(logs, step)
+            if metrics is not None:
+                emit(metrics)
+            for line in self.log_lines.lines(logs, step):
                 emit(line)
 
         def on_save(self, args, state, control, **kwargs):

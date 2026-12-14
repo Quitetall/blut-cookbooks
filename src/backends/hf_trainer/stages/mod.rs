@@ -30,6 +30,10 @@ pub(crate) fn forward_status(
 ) -> Box<dyn Fn(StatusLine) + Send + Sync> {
     let forwarder = crate::progress::Forwarder::new(ctx, stage_name);
     Box::new(move |line: StatusLine| {
+        if let StatusLine::Metrics { step, values } = &line {
+            forwarder.send_value(metrics_payload(*step, values));
+            return;
+        }
         let Some(update) = line.status_update() else {
             return;
         };
@@ -41,6 +45,29 @@ pub(crate) fn forward_status(
             _ => forwarder.send(&update),
         }
     })
+}
+
+/// A metrics line's stage-step payload: `step`, then each value at the top
+/// level, which is where the engine's metric fold (`blut results`) reads them.
+/// It has no `kind`, so `read_status` (`blut log`, `blut jobs`) passes it by.
+/// A value named like the coordinates or the tag is left out, so it cannot
+/// replace them.
+fn metrics_payload(
+    step: u64,
+    values: &std::collections::BTreeMap<String, f64>,
+) -> serde_json::Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("step".into(), step.into());
+    for (name, value) in values {
+        if matches!(name.as_str(), "step" | "total" | "kind") {
+            continue;
+        }
+        // `from_f64` is None for a value that is not finite: JSON has none.
+        if let Some(number) = serde_json::Number::from_f64(*value) {
+            payload.insert(name.clone(), number.into());
+        }
+    }
+    serde_json::Value::Object(payload)
 }
 
 /// Each HF stage, run against a stub trainer that prints what the wrapper
@@ -113,12 +140,23 @@ mod tests {
         ckpt: PathBuf,
         /// The final loss the stage's checkpoint records.
         final_loss: Option<f32>,
+        /// The engine's metric fold of the job: what `blut results` reads.
+        metrics: Vec<blut::lineage_db::MetricRow>,
     }
 
     /// Run one stage against the stub, whose `done` line reports `final_loss`
     /// (JSON), and return what the engine reads back.
-    #[allow(clippy::await_holding_lock)]
     async fn relayed<F, Fut>(final_loss: &str, run: F) -> Relayed
+    where
+        F: FnOnce(StageContext, &Path) -> Fut,
+        Fut: Future<Output = Result<HfCheckpoint, StageError>>,
+    {
+        relayed_with("", final_loss, run).await
+    }
+
+    /// [`relayed`], with `extra` (shell lines) printed before the stub's own.
+    #[allow(clippy::await_holding_lock)]
+    async fn relayed_with<F, Fut>(extra: &str, final_loss: &str, run: F) -> Relayed
     where
         F: FnOnce(StageContext, &Path) -> Fut,
         Fut: Future<Output = Result<HfCheckpoint, StageError>>,
@@ -149,7 +187,7 @@ mod tests {
         executable(
             &stub,
             &format!(
-                "echo '{{\"kind\":\"step\",\"step\":1,\"total\":4,\"loss\":null,\"lr\":null,\"vram_mb\":0}}'\n\
+                "{extra}echo '{{\"kind\":\"step\",\"step\":1,\"total\":4,\"loss\":null,\"lr\":null,\"vram_mb\":0}}'\n\
                  echo '{{\"kind\":\"step\",\"step\":2,\"total\":4,\"loss\":2.5,\"lr\":0.0002,\"vram_mb\":812}}'\n\
                  echo '{{\"kind\":\"step\",\"step\":4,\"total\":4,\"loss\":1.5,\"lr\":0.0001,\"vram_mb\":812}}'\n\
                  echo '{{\"kind\":\"eval\",\"step\":4,\"eval_loss\":1.9}}'\n\
@@ -185,12 +223,14 @@ mod tests {
             .find(|j| j.id == JOB)
             .expect("the job is listed");
         let log = blut::jobs::tail_log(JOB, 100).unwrap();
+        let metrics = blut::framework::lineage::fold_metrics(JOB).unwrap();
         Relayed {
             updates,
             summary,
             log,
             ckpt,
             final_loss: out.final_loss,
+            metrics,
         }
     }
 
@@ -279,6 +319,56 @@ mod tests {
     async fn hf_sft_progress_reaches_blut_log_and_blut_jobs() {
         let run = relayed("1.75", sft_stage).await;
         assert_progress_is_visible(&run);
+    }
+
+    /// HF's metrics lines reach the engine's metric fold (`blut results`)
+    /// with their values at the top level, and change nothing `blut log` or
+    /// `blut jobs` shows.
+    #[tokio::test]
+    async fn hf_metrics_lines_are_folded_and_leave_the_log_unchanged() {
+        let plain = relayed("1.75", sft_stage).await;
+        let run = relayed_with(
+            "echo '{\"kind\":\"metrics\",\"step\":2,\"values\":{\"loss\":2.5,\"grad_norm\":0.75,\"epoch\":0.5}}'\n\
+             echo '{\"kind\":\"metrics\",\"step\":4,\"values\":{\"eval_loss\":1.9,\"eval_runtime\":0.25}}'\n",
+            "1.75",
+            sft_stage,
+        )
+        .await;
+        assert_progress_is_visible(&run);
+        let without_ckpt = |r: &Relayed| r.log.replace(&r.ckpt.display().to_string(), "CKPT");
+        assert_eq!(
+            without_ckpt(&run),
+            without_ckpt(&plain),
+            "blut log is unchanged"
+        );
+        let folded: Vec<_> = run
+            .metrics
+            .iter()
+            .map(|m| (m.node_idx, m.step, m.metric.as_str(), m.value))
+            .collect();
+        for row in [
+            (3, 2, "grad_norm", 0.75),
+            (3, 2, "loss", 2.5),
+            (3, 4, "eval_loss", 1.9),
+            (3, 4, "eval_runtime", 0.25),
+            (3, -1, "grad_norm", 0.75),
+            (3, -1, "eval_loss", 1.9),
+        ] {
+            assert!(folded.contains(&row), "{row:?} not in {folded:?}");
+        }
+        // `epoch` is a coordinate (CONTRACT 1.2 §9), never a folded metric.
+        assert!(!folded.iter().any(|r| r.2 == "epoch"), "{folded:?}");
+    }
+
+    #[test]
+    fn a_metrics_payload_keeps_its_coordinate() {
+        let values = [("step".to_string(), 9.0), ("loss".to_string(), 0.5)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            super::metrics_payload(3, &values),
+            serde_json::json!({"step": 3, "loss": 0.5})
+        );
     }
 
     /// A run that trained no step has no final loss: the checkpoint records
