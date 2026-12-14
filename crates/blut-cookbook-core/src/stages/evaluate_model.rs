@@ -1,4 +1,10 @@
 //! Generic checkpoint evaluation stages.
+//!
+//! Each runs `blut_core.evaluator` (`blut_backends::evaluator`). Its report
+//! keeps the eval ingredient's flat metrics and adds the scorecard block
+//! under `"blut.scorecard"`, with `items.jsonl` beside it, whose items are the
+//! dataset's rows (CONTRACT.md, "Eval reports"). The checkpoint may be `hf/`,
+//! a model saved at the root, or a peft adapter.
 
 use std::path::{Path, PathBuf};
 
@@ -207,7 +213,9 @@ async fn run_evaluator(
 #[async_trait]
 impl Stage for EvaluateModel {
     const NAME: &'static str = "evaluate_model";
-    const SCHEMA: u32 = 2;
+    // 3: root and adapter checkpoints load; the report carries the scorecard
+    // block and items.jsonl.
+    const SCHEMA: u32 = 3;
     const RESOURCES: &'static [Resource] = &[Resource::Gpu];
     type Input = HfCheckpoint;
     type Output = EvalReport;
@@ -238,7 +246,8 @@ impl Stage for EvaluateModel {
 #[async_trait]
 impl Stage for EvaluateLoadedDataset {
     const NAME: &'static str = "evaluate_loaded_dataset";
-    const SCHEMA: u32 = 1;
+    // 2: as evaluate_model's 3.
+    const SCHEMA: u32 = 2;
     const RESOURCES: &'static [Resource] = &[Resource::Gpu];
     type Input = DatasetJsonl;
     type Output = EvalReport;
@@ -268,7 +277,8 @@ impl Stage for EvaluateLoadedDataset {
 #[async_trait]
 impl Stage for EvaluateHeldOut {
     const NAME: &'static str = "evaluate_held_out";
-    const SCHEMA: u32 = 1;
+    // 2: as evaluate_model's 3.
+    const SCHEMA: u32 = 2;
     const RESOURCES: &'static [Resource] = &[Resource::Gpu];
     type Input = (HfCheckpoint, DatasetJsonl);
     type Output = EvalReport;

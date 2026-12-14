@@ -86,6 +86,31 @@ pub const IMAGE_TEXT_PROFILE: VenvProfile = VenvProfile {
     dir_name: "hf-venv-image-text",
 };
 
+/// Bump when `LM_EVAL_PKGS` changes.
+pub const LM_EVAL_VENV_VERSION: &str = "1";
+
+/// EleutherAI lm-evaluation-harness, for the `eval_lm_harness` stage. Its
+/// own profile, so the harness's dependency set never moves the training
+/// venvs. lm-eval is pinned exactly: a release can change a task's prompts
+/// or scoring, and `blut_core.lm_harness.LM_EVAL_VERSION` names the same
+/// release. transformers stays on the major the training profile saves
+/// checkpoints with; peft loads LoRA adapters (`peft=` model argument).
+pub const LM_EVAL_PKGS: &[&str] = &[
+    "lm-eval[hf]==0.4.13",
+    "transformers>=4.45,<5",
+    "peft>=0.13,<1",
+    "accelerate>=0.34,<2",
+    "torch>=2.4,<3",
+    "safetensors>=0.4,<1",
+];
+
+pub const LM_EVAL_PROFILE: VenvProfile = VenvProfile {
+    version: LM_EVAL_VENV_VERSION,
+    pkgs: LM_EVAL_PKGS,
+    env_var: "BLUT_LM_EVAL_VENV",
+    dir_name: "lm-eval-venv",
+};
+
 /// Resolve the venv root. `$BLUT_HF_VENV` env wins; default
 /// `~/.local/share/blut/hf-venv/`.
 pub fn venv_root() -> PathBuf {
@@ -417,6 +442,40 @@ mod tests {
         assert!(!IMAGE_TEXT_PROFILE.pkgs.iter().any(|p| p.starts_with("trl")));
         assert!(IMAGE_TEXT_PROFILE.pkgs.contains(&"torchvision>=0.19,<1"));
         assert_eq!(IMAGE_TEXT_PROFILE.version, "2");
+    }
+
+    #[test]
+    fn lm_eval_profile_is_its_own_and_pins_the_runners_release() {
+        let _guard = crate::TEST_ENV_LOCK.lock().expect("test env lock poisoned");
+        let prev = std::env::var("BLUT_LM_EVAL_VENV").ok();
+        unsafe { std::env::remove_var("BLUT_LM_EVAL_VENV") };
+        let root = profile_root(&LM_EVAL_PROFILE);
+        assert!(root.ends_with("blut/lm-eval-venv"));
+        assert_ne!(root, profile_root(&CAUSAL_LM_PROFILE));
+        assert_ne!(root, profile_root(&IMAGE_TEXT_PROFILE));
+        unsafe { std::env::set_var("BLUT_LM_EVAL_VENV", "/tmp/lm-eval-venv-test") };
+        assert_eq!(
+            profile_root(&LM_EVAL_PROFILE),
+            PathBuf::from("/tmp/lm-eval-venv-test")
+        );
+        match prev {
+            Some(v) => unsafe { std::env::set_var("BLUT_LM_EVAL_VENV", v) },
+            None => unsafe { std::env::remove_var("BLUT_LM_EVAL_VENV") },
+        }
+        // The runner records the release it expects; the venv installs it.
+        let runner = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("python/blut_core/lm_harness.py"),
+        )
+        .unwrap();
+        let pinned = LM_EVAL_PKGS
+            .iter()
+            .find_map(|p| p.strip_prefix("lm-eval[hf]=="))
+            .expect("lm-eval is pinned exactly");
+        assert!(
+            runner.contains(&format!("LM_EVAL_VERSION = \"{pinned}\"")),
+            "blut_core/lm_harness.py names another lm-eval release than {pinned}"
+        );
+        assert_eq!(LM_EVAL_PROFILE.version, "1");
     }
 
     #[test]

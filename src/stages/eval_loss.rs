@@ -3,7 +3,13 @@
 //! Cross-entropy + perplexity over an eval split, evaluated against
 //! a checkpoint. Input is `(HfCheckpoint, DatasetJsonl)` — the
 //! checkpoint + the eval split. Output is an `EvalReport` with
-//! `{loss, perplexity, n_examples}` at the metric root.
+//! `{loss, perplexity, n_examples}` at the metric root, and a scorecard
+//! block: `nll` per row (`weighted_mean` over `items.jsonl`, weighted by the
+//! tokens each row predicts) and `perplexity` (`opaque`).
+//!
+//! The checkpoint may be `hf/`, a model at the root, or a peft adapter
+//! (`blut_core.checkpoint_layout`): the HF backend's trainers write the last
+//! two, which the evaluator used to refuse.
 //!
 //! Runs the `blut_core.evaluator` Python module with the `perplexity` eval
 //! ingredient: text rows are packed into `max_seq`-token blocks with the
@@ -43,7 +49,9 @@ impl Stage for EvalLoss {
     const NAME: &'static str = "eval_loss";
     // 2: measures instead of deriving a number from the checkpoint hash;
     // cached v1 reports are invalid.
-    const SCHEMA: u32 = 2;
+    // 3: loads root and adapter checkpoints (hf_sft_train's), and the report
+    // carries the scorecard block and items.jsonl.
+    const SCHEMA: u32 = 3;
     const RESOURCES: &'static [Resource] = &[Resource::Gpu];
     type Input = (HfCheckpoint, DatasetJsonl);
     type Output = EvalReport;
