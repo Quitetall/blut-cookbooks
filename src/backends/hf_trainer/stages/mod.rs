@@ -351,8 +351,9 @@ mod tests {
             (3, 2, "loss", 2.5),
             (3, 4, "eval_loss", 1.9),
             (3, 4, "eval_runtime", 0.25),
+            // The latest value of each metric; only the metrics lines carry these.
             (3, -1, "grad_norm", 0.75),
-            (3, -1, "eval_loss", 1.9),
+            (3, -1, "eval_runtime", 0.25),
         ] {
             assert!(folded.contains(&row), "{row:?} not in {folded:?}");
         }
