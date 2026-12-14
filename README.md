@@ -282,6 +282,41 @@ otherwise at the end of the epoch.
 The checkpoint these stages produce records the final loss the trainer
 reported, or none when it reported none (a run that trained no step).
 
+## Evaluation suites
+
+Every evaluation stage scores a checkpoint in any of three layouts: `hf/` (the
+generic trainer's), a model saved at the checkpoint's root, or a LoRA adapter,
+which is loaded onto the base model its `adapter_config.json` names. The HF
+backend's trainers write the last two.
+
+| Stage | Measures | Scorecard metrics |
+|---|---|---|
+| `eval_loss` | per-token NLL of the eval rows, packed as training packs them | `nll` (`weighted_mean`), `perplexity` (`opaque`) |
+| `evaluate_model`, `evaluate_held_out`, `evaluate_loaded_dataset` | the `eval` ingredient you name | `accuracy`: `top<k>_acc`; `perplexity`: as above; `loss_eval`: `loss` (`opaque`) |
+| `eval_lm_harness` | EleutherAI lm-evaluation-harness tasks | `<task>.<metric>`, `mean` or `opaque` |
+
+Each report keeps its flat metrics (`loss`, `perplexity`, `tasks.<task>.acc`,
+…) and adds a scorecard block under `"blut.scorecard"`, with `items.jsonl`
+beside it: one score per test item, so an experiment can compare two checkpoints
+item by item. An item of the generic evaluators is a dataset row
+(`row:<digest of its line>`); an item of `eval_lm_harness` is
+`<task>:<doc_id>`. The naming rules are in [CONTRACT.md](CONTRACT.md).
+
+`eval_lm_harness` runs in its own venv, built on first use at
+`~/.local/share/blut/lm-eval-venv` (`BLUT_LM_EVAL_VENV` moves it) with
+`lm-eval[hf]==0.4.13`, and needs the network the first time a task's data is
+fetched:
+
+```json
+{"tasks": ["hellaswag", "arc_easy"], "num_fewshot": 0, "limit": 200,
+ "batch_size": 8, "device": "cuda", "apply_chat_template": false}
+```
+
+`limit` caps the documents per task; unset scores them all. lm-eval's seeds
+are fixed, and the block's comparability map records the lm-eval version, each
+task's version and few-shot count, `limit`, `apply_chat_template` and the
+tokenizer, so two reports are compared only when they measured the same thing.
+
 ## Your own model, loss or step
 
 A run whose model, loss or training step is not a stock ingredient names its
