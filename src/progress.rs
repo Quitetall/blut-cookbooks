@@ -65,7 +65,10 @@ impl Forwarder {
         }
     }
 
-    fn send_value(&self, update: serde_json::Value) {
+    /// Send `update` as written: a stage step whose payload need not be a
+    /// `StatusUpdate` (an HF metrics line's values, which only the engine's
+    /// metric fold reads).
+    pub(crate) fn send_value(&self, update: serde_json::Value) {
         // No subscriber (a stage run outside an executor) is not an error.
         let _ = self.tx.send(StageEvent::StageStep {
             node_idx: self.node_idx,
