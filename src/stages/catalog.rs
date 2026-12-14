@@ -25,6 +25,7 @@ pub fn make_stage(name: &str) -> Option<Box<dyn StageDyn>> {
         "merge_lora" => Box::new(MergeLora),
         "convert_gguf" => Box::new(ConvertGguf),
         "register_model" => Box::new(RegisterModel),
+        "register_checkpoint" => Box::new(RegisterCheckpoint),
         "eval_loss" => Box::new(EvalLoss),
         "eval_lm_harness" => Box::new(EvalLmHarness),
         "eval_judge" => Box::new(EvalJudge),
@@ -52,6 +53,7 @@ pub fn names() -> &'static [&'static str] {
         "merge_lora",
         "convert_gguf",
         "register_model",
+        "register_checkpoint",
         "eval_loss",
         "eval_lm_harness",
         "eval_judge",
@@ -71,6 +73,12 @@ mod tests {
             let s = make_stage(n).unwrap_or_else(|| panic!("missing catalog entry: {n}"));
             assert_eq!(s.name(), *n, "catalog name vs stage name mismatch for {n}");
         }
+    }
+
+    #[test]
+    fn register_checkpoint_is_listed() {
+        assert!(names().contains(&"register_checkpoint"));
+        assert!(make_stage("register_checkpoint").is_some());
     }
 
     #[test]

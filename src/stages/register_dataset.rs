@@ -12,6 +12,15 @@
 //! call to the recipe. The registry write is intentional side
 //! effect; if it fails we surface a `Backend` error rather than
 //! silently dropping it.
+//!
+//! Idempotent, so a recipe can be rerun:
+//!
+//! * the name already registered with the same sha256: `Ok`, no new row;
+//! * the name registered with a different sha256: `BadInput` naming both,
+//!   because a name pins one exact dataset;
+//! * a concurrent run inserting the same name between our read and our insert
+//!   (the engine reports its UNIQUE violation as an ordinary error): re-read
+//!   the row and decide as above.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -64,17 +73,53 @@ impl Stage for RegisterDataset {
             )));
         }
         debug_assert!(input.n_examples >= 0, "input n_examples cannot be negative");
-        let rec = datasets_db::record_from_jsonl(
-            args.name.clone(),
-            &input.path,
-            args.kind.clone(),
-            args.metadata.clone(),
-        )
-        .map_err(|e| StageError::Backend(anyhow::anyhow!(e)))?;
-        let conn = datasets_db::open().map_err(|e| StageError::Backend(anyhow::anyhow!(e)))?;
-        datasets_db::add(&conn, &rec).map_err(|e| StageError::Backend(anyhow::anyhow!(e)))?;
+        let (name, path) = (args.name.clone(), input.path.clone());
+        let (kind, metadata) = (args.kind.clone(), args.metadata.clone());
+        tokio::task::spawn_blocking(move || register_idempotent(name, &path, kind, metadata))
+            .await
+            .map_err(|e| StageError::Backend(anyhow::anyhow!("dataset registry task: {e}")))??;
 
         Ok(input)
+    }
+}
+
+fn backend(e: impl std::fmt::Display) -> StageError {
+    StageError::Backend(anyhow::anyhow!("{e}"))
+}
+
+/// `Ok` when `registered` is the same content as `mine`, else the refusal.
+fn same_or_refuse(name: &str, registered: &str, mine: &str) -> Result<(), StageError> {
+    if registered == mine {
+        Ok(())
+    } else {
+        Err(StageError::BadInput(format!(
+            "dataset '{name}' is registered with sha256 {registered} but this one is {mine}; \
+             pick another name or remove the old registration"
+        )))
+    }
+}
+
+/// Register `path` under `name` unless the same content already is.
+fn register_idempotent(
+    name: String,
+    path: &std::path::Path,
+    kind: String,
+    metadata: Option<String>,
+) -> Result<(), StageError> {
+    let rec =
+        datasets_db::record_from_jsonl(name.clone(), path, kind, metadata).map_err(backend)?;
+    let conn = datasets_db::open().map_err(backend)?;
+    if let Some(existing) = datasets_db::get_by_name(&conn, &name).map_err(backend)? {
+        return same_or_refuse(&name, &existing.sha256, &rec.sha256);
+    }
+    match datasets_db::add(&conn, &rec) {
+        Ok(()) => Ok(()),
+        // Lost a race to a concurrent insert of the same name: the winner's
+        // row decides. No row means the insert failed for another reason.
+        Err(insert_err) => match datasets_db::get_by_name(&conn, &name).map_err(backend)? {
+            Some(existing) => same_or_refuse(&name, &existing.sha256, &rec.sha256),
+            None => Err(backend(insert_err)),
+        },
     }
 }
 
@@ -95,10 +140,10 @@ mod tests {
         // side-effect; full registry semantics are tested in
         // datasets_db's own module.
         let _guard = crate::TEST_ENV_LOCK.lock().expect("test env lock poisoned");
-        let previous_registry = std::env::var("LAMU_REGISTRY_DIR").ok();
+        let previous_registry = std::env::var("LAMU_MEMORY_DB").ok();
         let td = tempfile::tempdir().unwrap();
         unsafe {
-            std::env::set_var("LAMU_REGISTRY_DIR", td.path());
+            std::env::set_var("LAMU_MEMORY_DB", td.path().join("conversations.db"));
         }
         let p = td.path().join("data.jsonl");
         std::fs::write(&p, r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
@@ -115,17 +160,16 @@ mod tests {
         let out = RegisterDataset
             .run(&ctx(td.path()), input.clone(), &args)
             .await;
-        // datasets_db may or may not honour LAMU_REGISTRY_DIR depending
-        // on host config; what we can rigorously assert is that on the
-        // success path the output is byte-identical to the input.
-        if let Ok(out) = out {
-            assert_eq!(out.path, input.path);
-            assert_eq!(out.content_hash, input.content_hash);
-            assert_eq!(out.n_examples, input.n_examples);
-        }
         match previous_registry {
-            Some(value) => unsafe { std::env::set_var("LAMU_REGISTRY_DIR", value) },
-            None => unsafe { std::env::remove_var("LAMU_REGISTRY_DIR") },
+            Some(value) => unsafe { std::env::set_var("LAMU_MEMORY_DB", value) },
+            None => unsafe { std::env::remove_var("LAMU_MEMORY_DB") },
         }
+        // datasets_db reads LAMU_MEMORY_DB, so the write lands in the
+        // tempdir and the stage must succeed.
+        let out = out.expect("register_dataset into a scratch registry");
+        assert_eq!(out.path, input.path);
+        assert_eq!(out.content_hash, input.content_hash);
+        assert_eq!(out.n_examples, input.n_examples);
+        assert!(td.path().join("conversations.db").exists());
     }
 }

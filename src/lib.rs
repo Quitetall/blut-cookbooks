@@ -111,6 +111,9 @@ static STANDARD_STAGES_ERASED: &[(&str, blut::framework::stage::ErasedStageCtor)
     ("register_model", || {
         std::sync::Arc::new(stages::RegisterModel)
     }),
+    ("register_checkpoint", || {
+        std::sync::Arc::new(stages::RegisterCheckpoint)
+    }),
     ("eval_loss", || std::sync::Arc::new(stages::EvalLoss)),
     ("eval_lm_harness", || {
         std::sync::Arc::new(stages::EvalLmHarness)

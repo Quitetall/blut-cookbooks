@@ -191,6 +191,7 @@ impl Recipe for FinetunePretrained {
                     name: args.output_name.clone(),
                     notes: args.notes.clone(),
                     arch: "finetuned".into(),
+                    ..Default::default()
                 },
             )
             .finish();
