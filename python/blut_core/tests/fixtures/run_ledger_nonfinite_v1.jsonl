@@ -1,0 +1,2 @@
+{"experiment":"E9","identity":{"blut_job_id":"job-1","trainer_run_id":"sft-1"},"intent":"smoke","kind":"run_started","recipe":"hf_sft","run_uid":"job-1","schema":"blut.run-ledger/v1","seed":3,"started_unix":1765000000,"tenant":"lab"}
+{"duration_secs":90,"ended_unix":1765000090,"identity":{"blut_job_id":"job-1","config_fingerprint":"cfg-1","trainer_run_id":"sft-1"},"kind":"run_ended","metrics":{"best_acc":0.5},"outcome":"diverged","run_uid":"job-1","schema":"blut.run-ledger/v1","tier":"scratch"}

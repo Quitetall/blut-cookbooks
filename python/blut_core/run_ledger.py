@@ -22,6 +22,18 @@ sharing (experiment, config_fingerprint) and differing only by seed are repeats,
 and repeats are the only thing that turns a difference between two numbers into
 a claim. See `blut::run_ledger::compare`.
 
+HANDING OFF TO THE ENGINE. When BLUT runs the trainer with `BLUT_TRACK=1`
+(CONTRACT 1.2 §10) the engine reads the trainer's stdout and writes the run's
+ledger records itself. A RunLedger then appends nothing: `start` and
+`update_identity` print a `BLUT_IDENTITY` line of the join keys and `end` a
+`BLUT_SUMMARY` line of the headline metrics, each flushed. Without it the
+ledger is written here as before.
+
+NON-FINITE HEADLINES. The Rust reader types `RunEnded.metrics` as numbers, and
+JSON has no NaN: a line carrying one (bare or as a string) is malformed and
+the whole record is lost. `end` leaves such a metric out and names it on
+stderr; a `BLUT_SUMMARY` line carries it as `"nan"`, `"inf"` or `"-inf"`.
+
 THE WIRE FORMAT IS RUST'S. Records are read by `blut ledger` and by
 `tools/training_log.py`; a shape mismatch here is silent data loss, so the field
 names, the `kind` tag and the snake_case enums below mirror
@@ -33,6 +45,7 @@ from __future__ import annotations
 import atexit
 import fcntl
 import json
+import math
 import os
 import signal
 import sys
@@ -49,6 +62,28 @@ LEDGER_FILENAME = "run-ledger.jsonl"
 INTENTS = frozenset({"smoke", "probe", "campaign"})
 OUTCOMES = frozenset({"completed", "diverged", "killed", "oom", "failed"})
 TIERS = frozenset({"scratch", "recorded", "canonical"})
+
+IDENTITY_PREFIX = "BLUT_IDENTITY "
+SUMMARY_PREFIX = "BLUT_SUMMARY "
+
+
+def engine_tracks() -> bool:
+    """True when the engine records this run from stdout (`BLUT_TRACK=1`)."""
+    return os.environ.get("BLUT_TRACK") == "1"
+
+
+def _wire_number(value: float) -> float | str:
+    """A finite number as is; one that is not as CONTRACT 1.2's string."""
+    if math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "nan"
+    return "inf" if value > 0 else "-inf"
+
+
+def _print_line(prefix: str, payload: Mapping[str, Any]) -> None:
+    line = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    print(prefix + line, flush=True)
 
 
 def data_dir() -> Path:
@@ -95,7 +130,7 @@ def _locked_append(path: Path) -> Iterator[Any]:
 
 def _append(record: Mapping[str, Any], path: Path | None = None) -> None:
     target = path or ledger_path()
-    line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
     with _locked_append(target) as handle:
         handle.write(line + "\n")
 
@@ -162,9 +197,19 @@ class RunLedger:
         )
         self._started_at: float | None = None
         self._ended = False
+        self._handoff = engine_tracks()
+
+    def _print_identity(self, identity: Mapping[str, Any]) -> None:
+        # The engine knows the job; CONTRACT 1.2 ignores `blut_job_id`.
+        keys = {k: v for k, v in identity.items() if k != "blut_job_id"}
+        if keys:
+            _print_line(IDENTITY_PREFIX, keys)
 
     def start(self) -> None:
         self._started_at = time.time()
+        if self._handoff:
+            self._print_identity(self._identity)
+            return
         record: dict[str, Any] = {
             "kind": "run_started",
             "schema": SCHEMA,
@@ -194,10 +239,11 @@ class RunLedger:
         that is correct: it is what was known at the time. The ledger is
         append-only; nothing is rewritten.
         """
-        self._identity.update(
-            {k: v for k, v in _identity(self._identity["blut_job_id"], **fields).items()
-             if k != "blut_job_id"}
-        )
+        added = {k: v for k, v in _identity(self._identity["blut_job_id"], **fields).items()
+                 if k != "blut_job_id"}
+        self._identity.update(added)
+        if self._handoff:
+            self._print_identity(added)
 
     def end(
         self,
@@ -213,6 +259,11 @@ class RunLedger:
         if tier not in TIERS:
             raise ValueError(f"tier must be one of {sorted(TIERS)}, got {tier!r}")
         self._ended = True
+        if self._handoff:
+            if metrics:
+                _print_line(SUMMARY_PREFIX,
+                            {str(k): _wire_number(float(v)) for k, v in metrics.items()})
+            return
         now = time.time()
         record: dict[str, Any] = {
             "kind": "run_ended",
@@ -227,7 +278,14 @@ class RunLedger:
         if metrics:
             # Headline numbers only. Curves stay in wandb (ADR 0034, unchanged
             # by 0154) — a ledger that grows without bound stops being readable.
-            record["metrics"] = {str(k): float(v) for k, v in metrics.items()}
+            finite = {str(k): float(v) for k, v in metrics.items()
+                      if math.isfinite(float(v))}
+            dropped = sorted(str(k) for k in metrics if str(k) not in finite)
+            if dropped:
+                print(f"run_ledger: {self.run_uid}: left non-finite metrics out of "
+                      f"run_ended: {', '.join(dropped)}", file=sys.stderr, flush=True)
+            if finite:
+                record["metrics"] = finite
         _append(record, self.path)
 
 

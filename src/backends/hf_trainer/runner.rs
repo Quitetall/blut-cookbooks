@@ -14,19 +14,22 @@
 //!     `{"kind": "saved", "path": str}`
 //!     `{"kind": "done", "checkpoint_dir": str, "final_loss": f}`
 //!     `{"kind": "failed", "error": str}`
+//!     `{"kind": "metrics", "step": int, "values": {str: f, ...}}`
 //!     `loss`, `lr` and `final_loss` may be null: HF logs them only on some
 //!     steps, and a run that trained no step has no training loss.
 //!   - Stderr: free-form. Captured to tracing::warn.
 //!
 //! The stages relay these lines to the executor in the engine's trainer
 //! format, [`StatusLine::status_update`], which is what `blut log` and
-//! `blut jobs` read.
+//! `blut jobs` read. A `metrics` line is no trainer update: the stages send
+//! its values as a raw stage step, which the engine folds into `blut results`.
 //!
 //! The wrapper script lives at
 //! `src/backends/hf_trainer/python/hf_trainer_runner.py` and is
 //! invoked via the auto-managed venv at `~/.local/share/blut/hf-venv/`
 //! (see `super::venv`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -124,6 +127,7 @@ pub struct DpoConfig {
 /// One line emitted by the wrapper on stdout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StatusLine {
     Step {
         step: u64,
@@ -173,6 +177,14 @@ pub enum StatusLine {
     },
     Failed {
         error: String,
+    },
+    /// Every finite number one HF log event held (loss, grad_norm, epoch,
+    /// eval_* and the rest), by name. Not progress: the stage forwards it as a
+    /// raw stage step that `blut results` folds and `blut log` skips.
+    Metrics {
+        step: u64,
+        #[serde(default)]
+        values: BTreeMap<String, f64>,
     },
 }
 
@@ -249,6 +261,8 @@ impl StatusLine {
             StatusLine::Failed { error } => StatusUpdate::Failed {
                 error: error.clone(),
             },
+            // Metric values are not a trainer update; see `Metrics`.
+            StatusLine::Metrics { .. } => return None,
         })
     }
 }
@@ -672,6 +686,28 @@ mod tests {
             // Round-trip back.
             let _ = serde_json::to_string(&parsed).unwrap();
         }
+    }
+
+    /// A metrics line parses with its values, and is no trainer update: it
+    /// never reaches `blut log` as progress.
+    #[test]
+    fn a_metrics_line_parses_and_is_no_trainer_update() {
+        let line: StatusLine = serde_json::from_str(
+            r#"{"kind":"metrics","step":5,"values":{"loss":2.0,"grad_norm":0.75,"epoch":0.5}}"#,
+        )
+        .unwrap();
+        let StatusLine::Metrics { step, values } = &line else {
+            panic!("expected a metrics line, got {line:?}");
+        };
+        assert_eq!(*step, 5);
+        assert_eq!(
+            values
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            [("epoch", 0.5), ("grad_norm", 0.75), ("loss", 2.0)]
+        );
+        assert_eq!(line.status_update(), None);
     }
 
     fn update(line: &str) -> Option<StatusUpdate> {

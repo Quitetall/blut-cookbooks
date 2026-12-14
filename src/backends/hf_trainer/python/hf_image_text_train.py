@@ -383,6 +383,12 @@ def run(spec: Dict[str, Any], emit: Callable[[Dict[str, Any]], None]) -> None:
                 "kind": "step", "step": step, "total": total, "loss": last_loss,
                 "lr": lr_now, "grad_norm": norm, "tokens_per_second": win_tokens / dt,
             })
+            # The same values as a `metrics` line, which `blut results` folds.
+            # All are finite here: a non-finite loss or norm raised above.
+            emit({"kind": "metrics", "step": step, "values": {
+                "loss": last_loss, "learning_rate": lr_now, "grad_norm": norm,
+                "tokens_per_second": win_tokens / dt,
+            }})
             win_tokens = 0
             win_start = time.monotonic()
         if save_steps and step % save_steps == 0 and step < total:
