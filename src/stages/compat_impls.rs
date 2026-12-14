@@ -46,6 +46,8 @@ impl<B: TrainingBackend> Compatible<B> for MergeReports {}
 impl<B: TrainingBackend> Compatible<B> for MergeLora {}
 impl<B: TrainingBackend> Compatible<B> for ToChecksJsonl {}
 impl<B: TrainingBackend> Compatible<B> for FromChecksJsonl {}
+// Writes only the engine's model registry, which every backend shares.
+impl<B: TrainingBackend> Compatible<B> for RegisterCheckpoint {}
 
 // ── The engine's built-in checks ───────────────────────────────
 //
@@ -107,6 +109,7 @@ mod tests {
         _agnostic_witness::<TakeEval>();
         _agnostic_witness::<ToChecksJsonl>();
         _agnostic_witness::<FromChecksJsonl>();
+        _agnostic_witness::<RegisterCheckpoint>();
         _agnostic_witness::<blut::checks::CheckJsonl>();
         _agnostic_witness::<blut::checks::Assert>();
     }

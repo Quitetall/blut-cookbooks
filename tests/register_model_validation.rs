@@ -35,6 +35,7 @@ async fn run_with_name(name: &str) -> Result<GgufModel, StageError> {
                 name: name.into(),
                 notes: String::new(),
                 arch: "trained".into(),
+                ..Default::default()
             },
         )
         .await
