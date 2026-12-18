@@ -44,7 +44,9 @@ EXPECTED_CAP = 44 * GIB
 BACKEND = "windows-job-object"
 NEVER_ATTACHED = "no child was ever assigned"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-TINY_MODEL = "sshleifer/tiny-gpt2"
+# Ships model.safetensors: torch 2.6+ refuses the pre-1.6 pickle of
+# sshleifer/tiny-gpt2 under weights_only loading.
+TINY_MODEL = "hf-internal-testing/tiny-random-gpt2"
 
 
 def fail(message: str) -> None:
