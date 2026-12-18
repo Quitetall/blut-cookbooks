@@ -32,7 +32,9 @@ The API key: ``api_key_env`` names an environment variable, and only the name
 is ever written. With ``--api-key-stdin`` the key is the first line of stdin
 (how the stage passes it, so it never lands in a unit's environment);
 otherwise it is read from the named variable. It goes only into the
-``Authorization`` header.
+``Authorization`` header of the request to the judge, never onto a redirect.
+The stage refuses a variable not named ``BLUT_JUDGE_*`` and a key over plain
+http to a host that is not loopback.
 
 A judge is not deterministic, even at temperature 0: the stage declares it so.
 """
@@ -192,13 +194,16 @@ def call_judge(url: str, model: str, content: str, *, api_key: Optional[str],
         "stream": False,
     }).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     last = "no attempt"
     for attempt in range(retries + 1):
         if attempt:
             sleep(RETRY_BACKOFF_SECS * 2 ** (attempt - 1))
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        if api_key:
+            # Unredirected: urllib copies ordinary headers onto a redirect,
+            # which would hand the key to whatever host (or plain-http URL)
+            # the judge redirects to.
+            request.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
             with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310
                 raw = resp.read()

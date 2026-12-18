@@ -28,6 +28,18 @@
 //! value and hands it to the Python process on stdin, so it never reaches a
 //! command line, a config file, or a transient unit's environment.
 //!
+//! Two rules keep an arm or a recipe from sending someone else's secret to a
+//! server it chose (security review 2026-12-14):
+//!
+//! - `api_key_env` must start with `BLUT_JUDGE_`. Without the prefix an args
+//!   file could name `HF_TOKEN` or `AWS_SECRET_ACCESS_KEY` and post it as a
+//!   bearer token; with it, only a variable the user exported for a judge can
+//!   leave the process.
+//! - A key goes over plain `http://` only to a loopback host (`localhost`,
+//!   `127.0.0.0/8`, `::1`); any other host needs `https://`, so the key is
+//!   never readable on the network. The Python side sends the key as an
+//!   unredirected header, so a redirect cannot carry it elsewhere.
+//!
 //! **Not deterministic.** A judge model's answer can change between calls,
 //! even at temperature 0, so the stage declares `DETERMINISTIC = false`. A
 //! rerun does not replace a first measurement: the experiment scorer links it
@@ -64,8 +76,10 @@ pub struct Args {
     /// `{judge_endpoint}/v1/chat/completions`.
     #[serde(default)]
     pub judge_endpoint: String,
-    /// Name of the environment variable that holds the judge's API key. Only
-    /// the name is written anywhere. Unset sends no `Authorization` header.
+    /// Name of the environment variable that holds the judge's API key; it
+    /// must start with `BLUT_JUDGE_`. Only the name is written anywhere. Unset
+    /// sends no `Authorization` header. A key needs an `https://` endpoint
+    /// unless the host is loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// The judge's prompt, with `{prompt}` and `{response}` placeholders. It
@@ -140,12 +154,22 @@ impl Args {
         if self.prompts.iter().any(|p| p.trim().is_empty()) {
             return bad("a prompt is empty".into());
         }
-        if let Some(name) = &self.api_key_env
-            && !is_env_name(name)
-        {
-            return bad(format!(
-                "api_key_env {name:?} is not an environment variable name; it names the variable, it is not the key"
-            ));
+        if let Some(name) = &self.api_key_env {
+            if !is_env_name(name) {
+                return bad(format!(
+                    "api_key_env {name:?} is not an environment variable name; it names the variable, it is not the key"
+                ));
+            }
+            if !name.starts_with(JUDGE_KEY_PREFIX) {
+                return bad(format!(
+                    "api_key_env {name:?} does not start with {JUDGE_KEY_PREFIX}: only a variable exported for a judge may be sent to one. Export the key as {JUDGE_KEY_PREFIX}<NAME> and name that"
+                ));
+            }
+            if !endpoint.starts_with("https://") && !is_loopback_http(endpoint) {
+                return bad(format!(
+                    "judge_endpoint {endpoint:?} would send the key from {name} over plain http to a host that is not loopback; use https:// (plain http is allowed only for localhost, 127.0.0.0/8 and ::1)"
+                ));
+            }
         }
         if let Some(rubric) = &self.rubric {
             for placeholder in ["{prompt}", "{response}"] {
@@ -176,6 +200,55 @@ impl Args {
             ))),
         }
     }
+}
+
+/// The prefix every `api_key_env` must carry.
+const JUDGE_KEY_PREFIX: &str = "BLUT_JUDGE_";
+
+/// True when `endpoint` is an `http://` URL whose host is loopback:
+/// `localhost`, an IPv4 address in 127.0.0.0/8, or `[::1]`, with at most a
+/// numeric port after it. Anything this cannot read is not loopback, so an
+/// odd URL is refused rather than trusted.
+fn is_loopback_http(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo is refused outright: the host to trust must be unambiguous.
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((host, after)) = v6.split_once(']') else {
+            return false;
+        };
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        match host.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) if ip.is_loopback() => {}
+            _ => return false,
+        }
+        (host, port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty() && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -430,6 +503,36 @@ mod tests {
         let mut a = args();
         a.api_key_env = Some("sk-not-a-name".into());
         cases.push((a, "not an environment variable name"));
+        // Any other variable, such as another service's token, is refused.
+        for name in [
+            "HF_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "JUDGE_KEY",
+            "BLUT_JUDGE",
+        ] {
+            let mut a = args();
+            a.api_key_env = Some(name.into());
+            cases.push((a, "does not start with BLUT_JUDGE_"));
+        }
+        // A key never goes over plain http to a host that is not loopback.
+        for endpoint in [
+            "http://judge.example",
+            "http://judge.example:8000/v1",
+            "http://10.0.0.5:8000",
+            "http://128.0.0.1",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1@evil.example",
+            "http://evil.example#@127.0.0.1",
+            "http://[::2]:8000",
+            "http://[::1]evil.example",
+            "http://127.0.0.1:80x",
+        ] {
+            let mut a = args();
+            a.judge_endpoint = endpoint.into();
+            a.api_key_env = Some("BLUT_JUDGE_KEY".into());
+            cases.push((a, "over plain http"));
+        }
         let mut a = args();
         a.rubric = Some("grade {prompt}".into());
         cases.push((a, "{response}"));
@@ -445,6 +548,45 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_is_loopback_only_and_https_or_no_key_is_any_host() {
+        for ok in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8000",
+            "http://127.9.8.7:1/base",
+            "http://localhost:8000/",
+            "http://LOCALHOST",
+            "http://[::1]",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(is_loopback_http(ok), "{ok}");
+        }
+        for no in [
+            "https://127.0.0.1",
+            "http://",
+            "http://:8000",
+            "http://judge.example",
+            "http://[::1",
+            "http://127.0.0.1:",
+        ] {
+            assert!(!is_loopback_http(no), "{no}");
+        }
+        let mut a = args();
+        a.api_key_env = Some("BLUT_JUDGE_KEY".into());
+        for endpoint in [
+            "https://judge.example",
+            "https://10.0.0.5:8443/v1",
+            "http://localhost:9",
+        ] {
+            a.judge_endpoint = endpoint.into();
+            assert!(a.validate().is_ok(), "{endpoint}");
+        }
+        // Without a key nothing secret is sent, so any http(s) host is fine.
+        a.api_key_env = None;
+        a.judge_endpoint = "http://judge.example:8000".into();
+        assert!(a.validate().is_ok());
+    }
+
+    #[test]
     fn a_named_but_unset_key_is_refused_by_name() {
         let td = tempfile::tempdir().unwrap();
         let checkpoint = td.path().join("ckpt");
@@ -453,14 +595,14 @@ mod tests {
         input.path = checkpoint;
         let mut a = args();
         a.prompts = vec!["hi".into()];
-        a.api_key_env = Some("BLUT_EVAL_JUDGE_TEST_UNSET_KEY".into());
-        let r = with_env(&[("BLUT_EVAL_JUDGE_TEST_UNSET_KEY", None)], || {
+        a.api_key_env = Some("BLUT_JUDGE_TEST_UNSET_KEY".into());
+        let r = with_env(&[("BLUT_JUDGE_TEST_UNSET_KEY", None)], || {
             tokio::runtime::Runtime::new()
                 .unwrap()
                 .block_on(EvalJudge.run(&ctx(td.path()), (input, ds(1)), &a))
         });
         assert!(
-            matches!(&r, Err(StageError::BadInput(m)) if m.contains("BLUT_EVAL_JUDGE_TEST_UNSET_KEY") && m.contains("unset")),
+            matches!(&r, Err(StageError::BadInput(m)) if m.contains("BLUT_JUDGE_TEST_UNSET_KEY") && m.contains("unset")),
             "got {r:?}"
         );
     }
@@ -486,9 +628,9 @@ mod tests {
         assert_eq!(a.device, "cuda");
         assert_eq!((a.timeout_secs, a.max_retries), (120, 3));
         let mut a = Args::new("j", " http://h:8000/ ");
-        a.api_key_env = Some("JUDGE_KEY".into());
+        a.api_key_env = Some("BLUT_JUDGE_KEY".into());
         let config = judge_config(Path::new("/ckpt"), Path::new("/d.jsonl"), &a);
-        assert_eq!(config["api_key_env"], "JUDGE_KEY");
+        assert_eq!(config["api_key_env"], "BLUT_JUDGE_KEY");
         assert_eq!(config["judge_endpoint"], "http://h:8000/");
         assert_eq!(config["rubric"], serde_json::Value::Null);
     }
@@ -598,7 +740,7 @@ mod tests {
         let (endpoint, server) = stub_judge(vec!["Good.\nSCORE: 10", "No score here."]);
         let mut a = Args::new("judge-large", endpoint);
         a.prompts = vec!["one?".into(), "two?".into()];
-        a.api_key_env = Some("BLUT_EVAL_JUDGE_TEST_KEY".into());
+        a.api_key_env = Some("BLUT_JUDGE_TEST_KEY".into());
         a.max_retries = 0;
         a.timeout_secs = 30;
 
@@ -608,7 +750,7 @@ mod tests {
             &[
                 ("BLUT_HF_VENV", Some(&venv_s)),
                 ("BLUT_NO_CONTAIN", Some("1")),
-                ("BLUT_EVAL_JUDGE_TEST_KEY", Some(&key)),
+                ("BLUT_JUDGE_TEST_KEY", Some(&key)),
             ],
             || {
                 tokio::runtime::Runtime::new()
@@ -640,7 +782,7 @@ mod tests {
         assert!(ctx.stage_dir.join("responses.jsonl").is_file());
 
         let config = std::fs::read_to_string(ctx.stage_dir.join("judge_config.json")).unwrap();
-        assert!(config.contains("BLUT_EVAL_JUDGE_TEST_KEY"));
+        assert!(config.contains("BLUT_JUDGE_TEST_KEY"));
         let files = walk(td.path());
         assert!(files.len() >= 5, "{files:?}");
         for entry in files {

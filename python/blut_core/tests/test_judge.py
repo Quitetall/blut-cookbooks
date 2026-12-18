@@ -35,13 +35,23 @@ class Stub:
             def log_message(self, *args):
                 pass
 
+            def do_GET(self):
+                self.do_POST()
+
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else None
                 with stub.lock:
                     stub.requests.append({"path": self.path, "headers": dict(self.headers),
                                           "body": body})
                     step = stub.script.pop(0) if stub.script else stub.default
                 kind, value = step
+                if kind == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", value)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if kind == "stall":
                     stub.release.wait(value)
                     return
@@ -242,6 +252,20 @@ def test_key_is_read_from_the_named_env_and_written_nowhere(tmp_path, monkeypatc
     assert var.encode() in cfg.read_bytes()  # the name is written; the value never
     report = json.loads((out / "eval_report.json").read_text())
     assert report["mean_score"] == pytest.approx(6 / 9)
+
+
+def test_a_redirect_does_not_carry_the_key(tmp_path):
+    # urllib follows a 302 from a POST as a GET and copies ordinary headers;
+    # the key must stay with the judge that was named.
+    key = "k" + uuid.uuid4().hex
+    with Stub([]) as elsewhere:
+        with Stub([("redirect", elsewhere.endpoint + "/v1/chat/completions")]) as stub:
+            reply = judge.call_judge(stub.endpoint + "/v1/chat/completions", "judge-large",
+                                     "hi", api_key=key, seed=0, timeout=5, retries=0)
+    assert stub.requests[0]["headers"]["Authorization"] == f"Bearer {key}"
+    assert len(elsewhere.requests) == 1
+    assert "Authorization" not in elsewhere.requests[0]["headers"]
+    assert reply.text  # the redirect was followed; only the key stayed behind
 
 
 def test_key_from_stdin_and_a_named_but_unset_key(monkeypatch):
