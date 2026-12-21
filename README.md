@@ -170,7 +170,7 @@ declared recipe. Set its dataset path and row bounds, then:
 
 ```sh
 blut-core recipe declare crates/blut-cookbook-core/examples/guarded_dataset.json --run
-blut-core checks report <job>
+blut-core results <job> --checks
 ```
 
 With `on_breach: "block"` (the default) a breach fails the guard and nothing
@@ -249,7 +249,7 @@ and `hf_dpo_train` stages take the same `nproc_per_node` and `nnodes`.
 
 ## Following a training stage
 
-`blut-core log <job>` prints a training stage's progress and `blut-core jobs`
+`blut-core logs <job>` prints a training stage's progress and `blut-core jobs`
 its latest step and loss, read from the updates the stage forwards in the
 engine's trainer format. `vram` is the GPU memory the trainer's process holds
 after the step (0 off the GPU), not its peak. The step records the trainer
@@ -366,7 +366,7 @@ through the `python` ingredients above:
   `{"loss": loss, **metrics}` with each metric a number or a one-element
   tensor. Only `loss` is the step's loss (the epoch loss, `done`, divergence
   checks). The metrics go on the step's `BLUT_METRIC` line, as epoch means on
-  the epoch line, and into the labels `blut log` shows (`step 5/20
+  the epoch line, and into the labels `blut logs` shows (`step 5/20
   head_loss=0.4100 head_top1=0.6250`, `epoch 1/3 loss=… head_loss=…`). Names
   the trainer writes itself (`step`, `epoch`, `loss`, `lr`, `n_batches`,
   `rank`, `skipped_batches`, `vram_peak_mb`, `kind`, `phase`) are refused.

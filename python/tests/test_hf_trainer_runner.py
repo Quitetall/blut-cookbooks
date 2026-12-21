@@ -65,7 +65,7 @@ def test_a_multi_node_job_saves_on_every_node(runner):
 
 def test_vram_is_zero_off_the_gpu_and_measured_on_it(runner, monkeypatch):
     # The Rust side relays each step as the engine's trainer update, whose
-    # vram field `blut log` prints; it must be a measurement, never a guess.
+    # vram field `blut logs` prints; it must be a measurement, never a guess.
     import sys
     import types
 

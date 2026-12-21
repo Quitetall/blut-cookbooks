@@ -20,7 +20,7 @@ use super::StatusLine;
 /// The status callback an HF stage hands its runner: each wrapper line goes to
 /// the executor as the engine's trainer update
 /// ([`StatusLine::status_update`]), through [`crate::progress::Forwarder`].
-/// That is the format `blut log` and `blut jobs` read from a stage's forwarded
+/// That is the format `blut logs` and `blut jobs` read from a stage's forwarded
 /// progress; the `hf_step` and `hf_saved` payloads these stages used to send
 /// were in no format they parse, so an HF stage's progress never reached
 /// either.
@@ -49,7 +49,7 @@ pub(crate) fn forward_status(
 
 /// A metrics line's stage-step payload: `step`, then each value at the top
 /// level, which is where the engine's metric fold (`blut results`) reads them.
-/// It has no `kind`, so `read_status` (`blut log`, `blut jobs`) passes it by.
+/// It has no `kind`, so `read_status` (`blut logs`, `blut jobs`) passes it by.
 /// A value named like the coordinates or the tag is left out, so it cannot
 /// replace them.
 fn metrics_payload(
@@ -72,7 +72,7 @@ fn metrics_payload(
 
 /// Each HF stage, run against a stub trainer that prints what the wrapper
 /// prints, with its events persisted by the engine's own status writer and
-/// read back by the engine's own readers: `read_status` (what `blut log`
+/// read back by the engine's own readers: `read_status` (what `blut logs`
 /// renders) and `list_jobs` (what `blut jobs` prints). No torch, no GPU: the
 /// "venv" is a directory whose `bin/python` is `/bin/sh`.
 #[cfg(all(test, unix))]
@@ -130,11 +130,11 @@ mod tests {
 
     /// What the engine reads back from one stage's run.
     struct Relayed {
-        /// `read_status`: every trainer update, as `blut log` sees them.
+        /// `read_status`: every trainer update, as `blut logs` sees them.
         updates: Vec<StatusUpdate>,
         /// The job's row in `blut jobs`.
         summary: JobSummary,
-        /// `blut log`'s rendering.
+        /// `blut logs`'s rendering.
         log: String,
         /// The checkpoint directory the stub reported.
         ckpt: PathBuf,
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(run.summary.last_step, Some(4));
         assert_eq!(run.summary.last_loss, Some(1.5));
         assert_eq!(run.summary.final_loss, Some(1.75));
-        // `blut log`
+        // `blut logs`
         let log = &run.log;
         assert!(log.contains("… step 1/4"), "{log}");
         assert!(log.contains("step 4/4  loss=1.5000"), "{log}");
@@ -284,7 +284,7 @@ mod tests {
     }
 
     /// A loss HF logged as NaN reaches the engine's divergence check, and
-    /// `blut log` still shows the step.
+    /// `blut logs` still shows the step.
     #[test]
     fn a_diverged_line_trips_the_engines_check() {
         use blut::framework::control::StepMetrics;
@@ -322,7 +322,7 @@ mod tests {
     }
 
     /// HF's metrics lines reach the engine's metric fold (`blut results`)
-    /// with their values at the top level, and change nothing `blut log` or
+    /// with their values at the top level, and change nothing `blut logs` or
     /// `blut jobs` shows.
     #[tokio::test]
     async fn hf_metrics_lines_are_folded_and_leave_the_log_unchanged() {
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(
             without_ckpt(&run),
             without_ckpt(&plain),
-            "blut log is unchanged"
+            "blut logs is unchanged"
         );
         let folded: Vec<_> = run
             .metrics

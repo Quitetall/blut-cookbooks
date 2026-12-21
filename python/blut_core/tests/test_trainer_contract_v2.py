@@ -283,7 +283,7 @@ def test_dict_step_metrics_are_logged_and_only_the_loss_is_the_loss(tmp_path, ca
     assert epoch["loss"] == 2.0, "the epoch loss is the mean of the losses alone"
     assert (epoch["head_loss"], epoch["head_top1"]) == (1.0, 0.5), "epoch means"
 
-    # What `blut log` shows: the step updates as before, the metrics in a
+    # What `blut logs` shows: the step updates as before, the metrics in a
     # heartbeat beside each, and the epoch means in the epoch label.
     updates = _relayed(out)
     assert updates[:4] == [

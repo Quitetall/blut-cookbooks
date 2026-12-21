@@ -1,7 +1,7 @@
 """The generic trainer reports its progress in the engine's update format.
 
 `train_model` forwards every ``BLUT_STATUS <json>`` stdout line to the engine
-as the stage's progress (what `blut log` and `blut jobs` read) and leaves the
+as the stage's progress (what `blut logs` and `blut jobs` read) and leaves the
 ``[trainer]`` lines to the terminal. These tests pin what the trainer sends:
 each logged step with the loss, learning rate and GPU memory it measured, a
 save, the epoch, and the final loss, and never a value it did not measure.

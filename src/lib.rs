@@ -25,7 +25,7 @@
 //!   - `convert` — HF checkpoint → GGUF conversion (llama.cpp tools).
 //!   - `conversations` — lamu conversation-DB → JSONL dump.
 //!   - `progress` — forwards a trainer's updates as its stage's progress,
-//!     the format `blut log` and `blut jobs` read.
+//!     the format `blut logs` and `blut jobs` read.
 //!   - `StandardCookbook` — the `Cookbook` impl + `registry()` entry point.
 //!
 //! The engine primitives the ingredients wire (framework, artifacts, config,
