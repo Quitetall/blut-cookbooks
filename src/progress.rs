@@ -1,6 +1,6 @@
 //! Trainer progress, relayed to the engine.
 //!
-//! `blut log` and `blut jobs` read a plan's training progress from the updates
+//! `blut logs` and `blut jobs` read a plan's training progress from the updates
 //! a stage forwards as `StageEvent::StageStep`, each `update` one
 //! `blut::protocol::StatusUpdate` (the engine's `jobs::read_status`). A stage
 //! that forwards anything else, or nothing, is invisible to both.
@@ -31,7 +31,7 @@ pub struct Forwarder {
 
 impl Forwarder {
     /// For the stage running in `ctx`. `stage_name` is the stage the updates
-    /// are attributed to, with `ctx.node_idx` (what `blut log` prefixes and
+    /// are attributed to, with `ctx.node_idx` (what `blut logs` prefixes and
     /// the HPO scheduler maps to a trial).
     pub fn new(ctx: &StageContext, stage_name: &'static str) -> Self {
         Self {

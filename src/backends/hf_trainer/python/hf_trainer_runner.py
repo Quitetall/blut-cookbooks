@@ -25,7 +25,7 @@ Wire schema (matches `runner::StatusLine`):
 A `metrics` line carries every finite number one HF log event holds (loss,
 grad_norm, epoch, eval_* and the rest), one line per event. The Rust runner
 forwards it to the engine as a raw stage step, which `blut results` folds and
-`blut log` skips. Reporting goes over this wire and not through
+`blut logs` skips. Reporting goes over this wire and not through
 `blut_sdk.track`: blut_sdk is AGPL and this wrapper ships in an Apache-2.0
 crate. `report_to` stays empty.
 

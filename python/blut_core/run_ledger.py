@@ -34,7 +34,7 @@ JSON has no NaN: a line carrying one (bare or as a string) is malformed and
 the whole record is lost. `end` leaves such a metric out and names it on
 stderr; a `BLUT_SUMMARY` line carries it as `"nan"`, `"inf"` or `"-inf"`.
 
-THE WIRE FORMAT IS RUST'S. Records are read by `blut ledger` and by
+THE WIRE FORMAT IS RUST'S. Records are read by `blut exp ledger` and by
 `tools/training_log.py`; a shape mismatch here is silent data loss, so the field
 names, the `kind` tag and the snake_case enums below mirror
 `training/engine/src/run_ledger.rs` exactly and are covered by a round-trip test.

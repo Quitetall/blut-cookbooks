@@ -65,7 +65,7 @@ def _is_rank0() -> bool:
 #
 # `train_model` reads this process's stdout and forwards `BLUT_STATUS` lines
 # (``status.relay``) to the engine as the stage's progress, which is what
-# `blut log` and `blut jobs` show; the `[trainer]` lines stay the terminal's.
+# `blut logs` and `blut jobs` show; the `[trainer]` lines stay the terminal's.
 # Rank 0 reports progress; a failure is reported by the rank that hit it.
 
 def _current_lr(optimizer) -> "float | None":
@@ -103,7 +103,7 @@ def _report_step(step: int, total: int, loss: float, lr, vram_mb: int) -> None:
     A non-finite loss also goes as the string ``loss: "nan"`` (or ``"inf"``,
     ``"-inf"``). JSON has no such number, and the string is how the engine
     takes one: ``KillOnNaN`` and the HPO scheduler kill a diverged trial on it,
-    and ``blut log`` still reads the update as a heartbeat."""
+    and ``blut logs`` still reads the update as a heartbeat."""
     phase = f"step {step}/{total} loss={loss}"
     if not math.isfinite(loss):
         status.relay("heartbeat", phase=phase, vram_mb=vram_mb, loss=str(loss))
@@ -122,7 +122,7 @@ def _format_metrics(metrics: dict) -> str:
 
 def _report_step_metrics(step: int, total: int, metrics: dict) -> None:
     """The metrics a step returned beside its loss, as a heartbeat whose label
-    `blut log` shows. The step update has no field for them."""
+    `blut logs` shows. The step update has no field for them."""
     if metrics:
         status.relay("heartbeat", phase=f"step {step}/{total} {_format_metrics(metrics)}")
 

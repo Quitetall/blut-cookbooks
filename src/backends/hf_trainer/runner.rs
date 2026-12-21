@@ -20,7 +20,7 @@
 //!   - Stderr: free-form. Captured to tracing::warn.
 //!
 //! The stages relay these lines to the executor in the engine's trainer
-//! format, [`StatusLine::status_update`], which is what `blut log` and
+//! format, [`StatusLine::status_update`], which is what `blut logs` and
 //! `blut jobs` read. A `metrics` line is no trainer update: the stages send
 //! its values as a raw stage step, which the engine folds into `blut results`.
 //!
@@ -180,7 +180,7 @@ pub enum StatusLine {
     },
     /// Every finite number one HF log event held (loss, grad_norm, epoch,
     /// eval_* and the rest), by name. Not progress: the stage forwards it as a
-    /// raw stage step that `blut results` folds and `blut log` skips.
+    /// raw stage step that `blut results` folds and `blut logs` skips.
     Metrics {
         step: u64,
         #[serde(default)]
@@ -189,7 +189,7 @@ pub enum StatusLine {
 }
 
 impl StatusLine {
-    /// This line as the engine's trainer update, the format `blut log` and
+    /// This line as the engine's trainer update, the format `blut logs` and
     /// `blut jobs` read from a stage's forwarded progress
     /// (`StageEvent::StageStep { update }`), and the one the lamu trainer
     /// emits natively.
@@ -689,7 +689,7 @@ mod tests {
     }
 
     /// A metrics line parses with its values, and is no trainer update: it
-    /// never reaches `blut log` as progress.
+    /// never reaches `blut logs` as progress.
     #[test]
     fn a_metrics_line_parses_and_is_no_trainer_update() {
         let line: StatusLine = serde_json::from_str(
@@ -717,7 +717,7 @@ mod tests {
     }
 
     /// Each wrapper line maps to the engine's trainer update: the format
-    /// `blut log` and `blut jobs` read. A measured step is a step.
+    /// `blut logs` and `blut jobs` read. A measured step is a step.
     #[test]
     fn a_logged_step_becomes_the_engines_step() {
         assert_eq!(

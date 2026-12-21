@@ -85,7 +85,7 @@ pub struct Args {
     pub checkpoint_every_secs: Option<u32>,
     /// Print and emit the training loss every this many steps (`[trainer]
     /// step N/T loss=…`, a `BLUT_METRIC` `step` line, and a step update the
-    /// stage forwards to `blut log` and `blut jobs`). Unset: epoch lines
+    /// stage forwards to `blut logs` and `blut jobs`). Unset: epoch lines
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_every_steps: Option<u32>,
@@ -564,7 +564,7 @@ async fn train(
     let TrainerLaunch { cmdline, env } = trainer_command(ctx, args, &config_path)?;
 
     // The trainer marks its progress `BLUT_STATUS <update>` on stdout; those
-    // lines go to the engine as this stage's progress (what `blut log` and
+    // lines go to the engine as this stage's progress (what `blut logs` and
     // `blut jobs` read), every other line to the terminal as before. The
     // final loss it reports is the checkpoint's.
     let forwarder = blut_backends::progress::Forwarder::new(ctx, stage_name);

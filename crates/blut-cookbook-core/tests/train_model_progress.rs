@@ -1,10 +1,10 @@
-//! `train_model`'s progress reaches `blut log` and `blut jobs`.
+//! `train_model`'s progress reaches `blut logs` and `blut jobs`.
 //!
 //! The stage runs a stub in place of `python -m blut_core.trainer` (no torch,
 //! no GPU) that prints what the trainer prints: `[trainer]` lines,
 //! `BLUT_METRIC` lines, and its updates marked `BLUT_STATUS`. The engine's own
 //! status writer persists what the stage forwards, and the engine's own readers
-//! read it back: `read_status` (what `blut log` renders), `list_jobs` (what
+//! read it back: `read_status` (what `blut logs` renders), `list_jobs` (what
 //! `blut jobs` prints) and `tail_log`.
 #![cfg(unix)]
 
@@ -201,7 +201,7 @@ fn assert_progress_is_visible(
     assert_eq!(summary.last_step, Some(1));
     assert_eq!(summary.last_loss, Some(2.5));
     assert_eq!(summary.final_loss, Some(2.0));
-    // `blut log`
+    // `blut logs`
     assert!(log.contains("step 1/2  loss=2.5000"), "{log}");
     assert!(log.contains("… epoch 1/1 loss=2.0000"), "{log}");
     assert!(log.contains("done  final_loss=2.0000"), "{log}");
