@@ -71,3 +71,30 @@ def test_run_ledger_rejects_unknown_intent_outcome_and_tier(tmp_path: Path) -> N
         ledger.end("unknown")
     with pytest.raises(ValueError, match="tier must be one of"):
         ledger.end("completed", tier="invented")
+
+
+def test_outcomes_mirror_the_rust_enum() -> None:
+    # blut::run_ledger::Outcome, snake_case on the wire (blut yellow after the
+    # GPU release-modes merge, 2dbb95f7). A name missing here is refused at the
+    # call site; one the Rust reader lacks makes the whole line malformed.
+    assert OUTCOMES == {"completed", "diverged", "killed", "oom", "failed", "preempted"}
+
+
+def test_a_handoff_ends_a_run_as_preempted(tmp_path: Path) -> None:
+    # The run gave its GPU back at a checkpoint on request (exit 75, blut
+    # CONTRACT.md §13): the record ends "preempted", neither done nor failed,
+    # and the line keeps the Rust wire shape.
+    target = tmp_path / LEDGER_FILENAME
+    with track("run:9", "lamquant_joint_codec", path=target, trainer_run_id="joint-9") as ledger:
+        ledger.end("preempted", metrics={"best_val_r": 0.5})
+
+    started, ended = _records(target)
+    assert started["kind"] == "run_started"
+    assert ended["kind"] == "run_ended"
+    assert ended["schema"] == SCHEMA
+    assert ended["outcome"] == "preempted"
+    assert ended["tier"] == "scratch"
+    assert ended["metrics"] == {"best_val_r": 0.5}
+    assert ended["identity"] == {"blut_job_id": "run:9", "trainer_run_id": "joint-9"}
+    # Ending once is final: leaving the block records nothing more.
+    assert len(_records(target)) == 2

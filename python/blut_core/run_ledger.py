@@ -60,7 +60,10 @@ LEDGER_FILENAME = "run-ledger.jsonl"
 # Mirrors the Rust enums. Kept as frozensets rather than a class so a typo is a
 # loud rejection at the call site instead of a record the reader silently drops.
 INTENTS = frozenset({"smoke", "probe", "campaign"})
-OUTCOMES = frozenset({"completed", "diverged", "killed", "oom", "failed"})
+# "preempted": the run gave its GPU back at a checkpoint on request (exit 75,
+# blut CONTRACT.md §13) and will resume. blut <= 0.4.0-alpha.1 counts such a
+# line as malformed and refuses `mark-canonical`/`gc` while it is in the file.
+OUTCOMES = frozenset({"completed", "diverged", "killed", "oom", "failed", "preempted"})
 TIERS = frozenset({"scratch", "recorded", "canonical"})
 
 IDENTITY_PREFIX = "BLUT_IDENTITY "
